@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## state-m-0.9.4 - 2026-11-23
+#### Bug Fixes
+- update trait AsState - (33da7e3) - wangjirong
+
+- - -
+
 ## state-m-0.9.3 - 2026-11-14
 #### Bug Fixes
 - added init_value method for Reader. - (d56dd50) - wangjirong
