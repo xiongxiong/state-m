@@ -30,9 +30,15 @@ pub trait KeyIsTag<T> {
 }
 
 /// State type needs to implement these traits: Clone, Debug, Default, PartialEq.
-pub trait AsState: 'static + Clone + Debug + Default + PartialEq + Send + Sync {}
+pub trait AsState:
+    'static + Clone + Debug + Default + Eq + PartialEq + PartialOrd + Ord + Send + Sync
+{
+}
 
-impl<T> AsState for T where T: 'static + Clone + Debug + Default + PartialEq + Send + Sync {}
+impl<T> AsState for T where
+    T: 'static + Clone + Debug + Default + Eq + PartialEq + PartialOrd + Ord + Send + Sync
+{
+}
 
 /// Tag type needs to implement these traits: Clone, Debug, Eq, Hash, Send, Sync.
 pub trait AsKey: 'static + Clone + Debug + Eq + Hash + Ord + Send + Sync {}

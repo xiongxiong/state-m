@@ -49,7 +49,7 @@ where
     Phantom(IdX),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, PartialOrd, Ord)]
 pub struct MyCusTyp(usize);
 
 impl From<String> for MyCusTyp {
