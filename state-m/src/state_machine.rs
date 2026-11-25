@@ -64,9 +64,9 @@ where
         match self.1.get(&k) {
             Some(v) => match v.value().2.downcast_ref::<ArcHandle<T>>() {
                 Some(h) => Ok(h.clone()),
-                None => Err(GetHandleError::TypeNotMatch),
+                None => Err(GetHandleError::TypeNotMatch(self.id(), tag.into())),
             },
-            None => Err(GetHandleError::HandleNotExist(tag.into())),
+            None => Err(GetHandleError::HandleNotExist(self.id(), tag.into())),
         }
     }
 }
@@ -79,6 +79,11 @@ where
     /// * `id` - used to distinguish between different log messages.
     pub fn new(id: &str) -> Self {
         Self(id.into(), Default::default())
+    }
+
+    /// Get id of state machine.
+    pub fn id(&self) -> String {
+        self.0.clone()
     }
 
     /// Structured debug state of state machine.
@@ -120,7 +125,7 @@ where
                     h.close();
                     Ok(true)
                 }
-                None => Err(GetHandleError::TypeNotMatch),
+                None => Err(GetHandleError::TypeNotMatch(self.id(), tag.clone().into())),
             },
             None => Ok(false),
         }
@@ -202,10 +207,10 @@ where
     {
         let k = tag.clone().into();
         if self.1.contains_key(&k) {
-            return Err(AddHandleError::AlreadyExist(tag.into()));
+            return Err(AddHandleError::AlreadyExist(self.id(), tag.into()));
         }
         let h = ArcHandle(Arc::new(Handle::from_source(
-            self.0.clone(),
+            self.id(),
             tag.clone(),
             Source::<T::Value>::new(capacity, pass_checks),
         )));
@@ -226,13 +231,13 @@ where
     {
         let k = tag.clone().into();
         if self.1.contains_key(&k) {
-            return Err(AddHandleError::AlreadyExist(tag.into()));
+            return Err(AddHandleError::AlreadyExist(self.id(), tag.into()));
         }
         if reader.is_closed() {
-            return Err(AddHandleError::ChannelClosed);
+            return Err(AddHandleError::ChannelClosed(self.id(), tag.into()));
         }
         let h = ArcHandle(Arc::new(Handle::from_reader(
-            self.0.clone(),
+            self.id(),
             tag.clone(),
             reader,
         )));
@@ -360,7 +365,7 @@ where
             ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
             + Send,
     {
-        let id = self.0.clone();
+        let id = self.id();
         let cancel_token = CancellationToken::new();
         let cancel_token_c = cancel_token.clone();
         let handle = self.get_handle(tag.clone())?;
@@ -443,7 +448,7 @@ where
                 .collect::<Vec<_>>();
             states
         };
-        let id = self.0.clone();
+        let id = self.id();
         let cancel_token = CancellationToken::new();
         let cancel_token_c = cancel_token.clone();
         tokio::spawn(async move {
@@ -525,7 +530,7 @@ where
                 .map(|(t, h)| ((*t).clone(), h.value()))
                 .collect::<Vec<_>>()
         };
-        let id = self.0.clone();
+        let id = self.id();
         let (tx, _) = tokio::sync::broadcast::channel(capacity);
         let tx_c = tx.clone();
         tokio::spawn(async move {
@@ -1344,10 +1349,10 @@ pub enum GetHandleError<K>
 where
     K: AsKey,
 {
-    #[error("State handle for tag [{0:?}] not exist.")]
-    HandleNotExist(K),
-    #[error("Type of state value does not match.")]
-    TypeNotMatch,
+    #[error("{0} | state handle for tag [{1:?}] not exist.")]
+    HandleNotExist(Id, K),
+    #[error("{0} | type of state value for tag [{1:?}] does not match.")]
+    TypeNotMatch(Id, K),
 }
 
 /// AddHandleError
@@ -1356,10 +1361,10 @@ pub enum AddHandleError<K>
 where
     K: AsKey,
 {
-    #[error("State handle for tag [{0:?}] already exist.")]
-    AlreadyExist(K),
-    #[error("The state channel has been closed.")]
-    ChannelClosed,
+    #[error("{0} | state handle for tag [{1:?}] already exist.")]
+    AlreadyExist(Id, K),
+    #[error("{0} | the state channel for tag [{1:?}] has been closed.")]
+    ChannelClosed(Id, K),
 }
 
 #[derive(Debug, Error)]
