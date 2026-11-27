@@ -24,6 +24,11 @@ pub trait IsHidden {
     const HIDDEN: bool;
 }
 
+/// If record changes of the tag in log
+pub trait IsRecord {
+    const RECORD: bool;
+}
+
 /// Judge if a key associated with a tag or not.
 pub trait KeyIsTag<T> {
     fn predicate(&self) -> bool;

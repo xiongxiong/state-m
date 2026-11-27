@@ -1,5 +1,5 @@
 use crate::{
-    AsState, KvAssoc,
+    AsState, IsHidden, IsRecord, KvAssoc,
     barrier::AsPassCheck,
     reader::Reader,
     source::Source,
@@ -40,12 +40,12 @@ impl_downcast!(AsHandle);
 #[derive(Clone, Debug)]
 pub(crate) struct ArcHandle<T>(pub Arc<Handle<T>>)
 where
-    T: Clone + Debug + KvAssoc,
+    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
     T::Value: AsState;
 
 impl<T> Deref for ArcHandle<T>
 where
-    T: Clone + Debug + KvAssoc,
+    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
     T::Value: AsState,
 {
     type Target = Handle<T>;
@@ -57,7 +57,7 @@ where
 
 impl<T> AsHandle for ArcHandle<T>
 where
-    T: 'static + Clone + Debug + KvAssoc + Send + Sync,
+    T: 'static + Clone + Debug + IsHidden + IsRecord + KvAssoc + Send + Sync,
     T::Value: AsState,
 {
     fn debug_state(&self) -> DebugStateH {
@@ -81,7 +81,7 @@ where
 #[derive(Debug)]
 pub(crate) struct Handle<T>
 where
-    T: Clone + Debug + KvAssoc,
+    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
     T::Value: AsState,
 {
     sm_id: String,
@@ -93,7 +93,7 @@ where
 
 impl<T> Drop for Handle<T>
 where
-    T: Clone + Debug + KvAssoc,
+    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
     T::Value: AsState,
 {
     fn drop(&mut self) {
@@ -103,7 +103,7 @@ where
 
 impl<T> Handle<T>
 where
-    T: Clone + Debug + KvAssoc,
+    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
     T::Value: AsState,
 {
     fn recver(&self) -> Receiver<StateEvent<T::Value>> {
@@ -140,7 +140,9 @@ where
                 let tag = &self.tag;
                 for check in source.pass_checks.iter() {
                     if !check.is_open() {
-                        tracing::debug!("{sm_id} | {tag:?} | wait pass_check -- {check:?}");
+                        if T::RECORD {
+                            tracing::debug!("{sm_id} | {tag:?} | wait pass_check -- {check:?}");
+                        }
                         check.notified().await;
                     }
                 }
@@ -185,9 +187,11 @@ where
                         *guard = v;
                         match source.sender.send(event) {
                             Ok(recver_count) => {
-                                tracing::debug!(
-                                    "{sm_id} | {tag:?} | send | {recver_count} -- {state:?}"
-                                );
+                                if T::RECORD {
+                                    tracing::debug!(
+                                        "{sm_id} | {tag:?} | send | {recver_count} -- {state:?}"
+                                    );
+                                }
                                 (state, wait_rx)
                             }
                             Err(e) => {
@@ -201,7 +205,9 @@ where
                 };
                 if let (state, Some(mut rx)) = res {
                     _ = rx.recv().await;
-                    tracing::debug!("{sm_id} | {tag:?} | done -- {state:?}");
+                    if T::RECORD {
+                        tracing::debug!("{sm_id} | {tag:?} | done -- {state:?}");
+                    }
                 } else {
                     tokio::task::yield_now().await;
                 }
@@ -214,7 +220,7 @@ where
 
 impl<T> Handle<T>
 where
-    T: Clone + Debug + KvAssoc,
+    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
     T::Value: AsState,
 {
     pub fn is_source(&self) -> bool {
@@ -350,7 +356,7 @@ where
 
 impl<T> Handle<T>
 where
-    T: 'static + Clone + Debug + KvAssoc + Send,
+    T: 'static + Clone + Debug + IsHidden + IsRecord + KvAssoc + Send,
     T::Value: AsState,
 {
     pub async fn init(&self) {
@@ -390,11 +396,13 @@ where
                                 if event.is_touch || s_new.value != s_old.value {
                                     for check in pass_checks.iter() {
                                         if !check.is_open() {
-                                            tracing::debug!("{sm_id} | {tag:?} | wait pass_check -- {check:?}");
+                                            if T::RECORD {
+                                                tracing::debug!("{sm_id} | {tag:?} | wait pass_check -- {check:?}");
+                                            }
                                             check.notified().await;
                                         }
                                     }
-                                    if !is_source {
+                                    if !is_source && T::RECORD {
                                         tracing::debug!("{sm_id} | {tag:?} | recv -- {s_new:?}");
                                     }
                                     {

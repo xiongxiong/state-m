@@ -14,15 +14,17 @@ use syn::{
     token::Comma,
 };
 
-const STATE_TAG_ARGS: &str = "#[state_tag(phantom = false, generics = <A>, assoc = AssocType, hidden = false, label = \"AssocLabel\")]";
+const STATE_TAG_ARGS: &str = "#[state_tag(phantom = false, generics = <A>, assoc = AssocType, label = \"AssocLabel\", hidden = false, record = true)]";
 
 #[derive(Clone, Debug)]
 struct StateTagArgs {
+    /// Use 'phantom' attribute to create phantom tag which is useless but using generic types.
     pub phantom: AttributePropertyPhantom,
     pub generics: AttributePropertyGenerics,
     pub assoc: AttributePropertyAssoc,
-    pub hidden: AttributePropertyHidden,
     pub label: AttributePropertyLabel,
+    pub hidden: AttributePropertyHidden,
+    pub record: AttributePropertyRecord,
 }
 
 impl AttributeComponent for StateTagArgs {
@@ -44,12 +46,14 @@ impl Parse for StateTagArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let error = |ident: &syn::Ident| -> syn::Error {
             let known = format!(
-                "Known entries of attribute {} are: {}[optional], {}, {}[optional], {}[optional].",
+                "Known entries of attribute {} are: {}[optional], {}[optional], {}, {}[optional], {}[optional], {}[optional].",
                 StateTagArgs::KEYWORD,
+                AttributePropertyPhantomMarker::KEYWORD,
                 AttributePropertyGenericsMarker::KEYWORD,
                 AttributePropertyAssocMarker::KEYWORD,
-                AttributePropertyHiddenMarker::KEYWORD,
                 AttributePropertyLabelMarker::KEYWORD,
+                AttributePropertyHiddenMarker::KEYWORD,
+                AttributePropertyRecordMarker::KEYWORD,
             );
             syn_err!(
                 ident,
@@ -63,8 +67,9 @@ impl Parse for StateTagArgs {
         let mut opt_phantom: Option<AttributePropertyPhantom> = None;
         let mut opt_generics: Option<AttributePropertyGenerics> = None;
         let mut opt_assoc: Option<AttributePropertyAssoc> = None;
-        let mut opt_hidden: Option<AttributePropertyHidden> = None;
         let mut opt_label: Option<AttributePropertyLabel> = None;
+        let mut opt_hidden: Option<AttributePropertyHidden> = None;
+        let mut opt_record: Option<AttributePropertyRecord> = None;
         while !input.is_empty() {
             let lookahead = input.lookahead1();
             if lookahead.peek(syn::Ident) {
@@ -79,11 +84,14 @@ impl Parse for StateTagArgs {
                     AttributePropertyAssoc::KEYWORD => {
                         opt_assoc = Some(AttributePropertyAssoc::parse(input)?);
                     }
+                    AttributePropertyLabel::KEYWORD => {
+                        opt_label = Some(AttributePropertyLabel::parse(input)?);
+                    }
                     AttributePropertyHidden::KEYWORD => {
                         opt_hidden = Some(AttributePropertyHidden::parse(input)?);
                     }
-                    AttributePropertyLabel::KEYWORD => {
-                        opt_label = Some(AttributePropertyLabel::parse(input)?);
+                    AttributePropertyRecord::KEYWORD => {
+                        opt_record = Some(AttributePropertyRecord::parse(input)?);
                     }
                     _ => return Err(error(&ident)),
                 }
@@ -99,8 +107,9 @@ impl Parse for StateTagArgs {
             phantom: opt_phantom.unwrap_or_default(),
             generics: opt_generics.unwrap_or_default(),
             assoc: opt_assoc.unwrap_or_default(),
-            hidden: opt_hidden.unwrap_or_default(),
             label: opt_label.unwrap_or_default(),
+            hidden: opt_hidden.unwrap_or_default(),
+            record: opt_record.unwrap_or_default(),
         })
     }
 }
@@ -145,6 +154,16 @@ where
     }
 }
 
+impl<IntoT> Assign<AttributePropertyRecord, IntoT> for StateTagArgs
+where
+    IntoT: Into<AttributePropertyRecord>,
+{
+    #[inline(always)]
+    fn assign(&mut self, component: IntoT) {
+        self.record = component.into()
+    }
+}
+
 impl<IntoT> Assign<AttributePropertyLabel, IntoT> for StateTagArgs
 where
     IntoT: Into<AttributePropertyLabel>,
@@ -184,6 +203,15 @@ impl AttributePropertyComponent for AttributePropertyAssocMarker {
     const KEYWORD: &'static str = "assoc";
 }
 
+type AttributePropertyLabel = AttributePropertyOptionalSyn<Expr, AttributePropertyLabelMarker>;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AttributePropertyLabelMarker;
+
+impl AttributePropertyComponent for AttributePropertyLabelMarker {
+    const KEYWORD: &'static str = "label";
+}
+
 type AttributePropertyHidden = AttributePropertyOptionalSyn<LitBool, AttributePropertyHiddenMarker>;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -193,13 +221,13 @@ impl AttributePropertyComponent for AttributePropertyHiddenMarker {
     const KEYWORD: &'static str = "hidden";
 }
 
-type AttributePropertyLabel = AttributePropertyOptionalSyn<Expr, AttributePropertyLabelMarker>;
+type AttributePropertyRecord = AttributePropertyOptionalSyn<LitBool, AttributePropertyRecordMarker>;
 
 #[derive(Clone, Copy, Debug, Default)]
-struct AttributePropertyLabelMarker;
+struct AttributePropertyRecordMarker;
 
-impl AttributePropertyComponent for AttributePropertyLabelMarker {
-    const KEYWORD: &'static str = "label";
+impl AttributePropertyComponent for AttributePropertyRecordMarker {
+    const KEYWORD: &'static str = "record";
 }
 
 fn state_tag_args(attrs: &Vec<Attribute>) -> StateTagArgs {
@@ -641,6 +669,26 @@ pub fn state_tag(item: TokenStream) -> TokenStream {
                 };
                 quotes.push(q_is_hidden);
 
+                // IsRecord
+                let q_is_record = match args.record.internal() {
+                    Some(lit) => {
+                        let record = lit.value;
+                        quote! {
+                            impl #q_t_g_args IsRecord for #t_name #q_t_g_args #q_t_where {
+                                const RECORD: bool = #record;
+                            }
+                        }
+                    }
+                    None => {
+                        quote! {
+                            impl #q_t_g_args IsRecord for #t_name #q_t_g_args #q_t_where {
+                                const RECORD: bool = true;
+                            }
+                        }
+                    }
+                };
+                quotes.push(q_is_record);
+
                 // Debug
                 let q_debug = match args.label.internal() {
                     Some(expr) => {
@@ -717,6 +765,10 @@ pub fn state_tag(item: TokenStream) -> TokenStream {
 
                 impl #q_i_g_args IsHidden for #i_ident #q_i_g_args #i_where {
                     const HIDDEN: bool = false;
+                }
+
+                impl #q_i_g_args IsRecord for #i_ident #q_i_g_args #i_where {
+                    const RECORD: bool = true;
                 }
 
                 impl #q_i_g_args KeyIsTag<#i_ident> for #i_ident #q_i_g_args #i_where {
@@ -863,7 +915,7 @@ pub fn watch_sm(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<K> + IsHidden + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1028,7 +1080,7 @@ pub fn watch_decl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1091,7 +1143,7 @@ pub fn watch_impl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1170,7 +1222,7 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<K> + IsHidden + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1335,7 +1387,7 @@ pub fn merge_reader_decl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1389,7 +1441,7 @@ pub fn merge_reader_impl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1510,7 +1562,7 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
     quote!{
         pub async fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Result<(#(#reader_typs)*), GetHandleError<K>>
         where
-            T: 'static + Clone + Debug + Into<K> + IsHidden + KvAssoc + Send + Sync,
+            T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
             T::Value: AsState,
             F: 'static + Fn(T::Value) -> (#(#state_typs)*) + Send,
             #(#state_typ_cons)*
@@ -1581,7 +1633,7 @@ pub fn split_reader_decl(input: TokenStream) -> TokenStream {
         /// Split a state reader into multiple state readers.
         fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Pin<Box<dyn Future<Output = Result<(#(#reader_typs)*), GetHandleError<Self::K>>> + Send>>
         where
-            T: 'static + Clone + Debug + Into<Self::K> + IsHidden + KvAssoc + Send + Sync,
+            T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
             T::Value: AsState,
             F: 'static + Fn(T::Value) -> (#(#state_typs)*) + Send,
             #(#state_typ_cons)*;
@@ -1623,7 +1675,7 @@ pub fn split_reader_impl(input: TokenStream) -> TokenStream {
     quote!{
         fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Pin<Box<dyn Future<Output = Result<(#(#reader_typs)*), GetHandleError<Self::K>>> + Send>>
         where
-            T: 'static + Clone + Debug + Into<Self::K> + IsHidden + KvAssoc + Send + Sync,
+            T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
             T::Value: AsState,
             F: 'static + Fn(T::Value) -> (#(#state_typs)*) + Send,
             #(#state_typ_cons)*
@@ -1673,7 +1725,7 @@ pub fn watch_group_sm(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<K> + IsHidden + KvAssoc + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<K> + IsHidden + IsRecord + KvAssoc + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
@@ -1858,7 +1910,7 @@ pub fn watch_group_decl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + KvAssoc + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
@@ -1918,7 +1970,7 @@ pub fn watch_group_impl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + KvAssoc + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
@@ -1981,7 +2033,7 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<K> + IsHidden + KvAssoc + PartialEq + Send + Sync + TryFrom<K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<K> + IsHidden + IsRecord + KvAssoc + PartialEq + Send + Sync + TryFrom<K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
@@ -2146,7 +2198,7 @@ pub fn merge_group_decl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + KvAssoc + PartialEq + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + IsRecord + KvAssoc + PartialEq + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
@@ -2204,7 +2256,7 @@ pub fn merge_group_impl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + KvAssoc + PartialEq + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + IsRecord + KvAssoc + PartialEq + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
