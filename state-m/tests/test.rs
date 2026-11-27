@@ -45,8 +45,6 @@ where
     UniRouteO,
     #[state_tag(generics = <IdX>, assoc = Option<IdX>, label = "phan")]
     Phan(PhantomData<IdX>),
-    #[state_tag(phantom = true)]
-    Phantom(IdX),
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, PartialOrd, Ord)]

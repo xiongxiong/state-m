@@ -14,12 +14,10 @@ use syn::{
     token::Comma,
 };
 
-const STATE_TAG_ARGS: &str = "#[state_tag(phantom = false, generics = <A>, assoc = AssocType, label = \"AssocLabel\", hidden = false, record = true)]";
+const STATE_TAG_ARGS: &str = "#[state_tag(generics = <A>, assoc = AssocType, label = \"AssocLabel\", hidden = false, record = true)]";
 
 #[derive(Clone, Debug)]
 struct StateTagArgs {
-    /// Use 'phantom' attribute to create phantom tag which is useless but using generic types.
-    pub phantom: AttributePropertyPhantom,
     pub generics: AttributePropertyGenerics,
     pub assoc: AttributePropertyAssoc,
     pub label: AttributePropertyLabel,
@@ -46,9 +44,8 @@ impl Parse for StateTagArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let error = |ident: &syn::Ident| -> syn::Error {
             let known = format!(
-                "Known entries of attribute {} are: {}[optional], {}[optional], {}, {}[optional], {}[optional], {}[optional].",
+                "Known entries of attribute {} are: {}[optional], {}, {}[optional], {}[optional], {}[optional].",
                 StateTagArgs::KEYWORD,
-                AttributePropertyPhantomMarker::KEYWORD,
                 AttributePropertyGenericsMarker::KEYWORD,
                 AttributePropertyAssocMarker::KEYWORD,
                 AttributePropertyLabelMarker::KEYWORD,
@@ -64,7 +61,6 @@ impl Parse for StateTagArgs {
                 qt! { #ident }
             )
         };
-        let mut opt_phantom: Option<AttributePropertyPhantom> = None;
         let mut opt_generics: Option<AttributePropertyGenerics> = None;
         let mut opt_assoc: Option<AttributePropertyAssoc> = None;
         let mut opt_label: Option<AttributePropertyLabel> = None;
@@ -75,9 +71,6 @@ impl Parse for StateTagArgs {
             if lookahead.peek(syn::Ident) {
                 let ident: syn::Ident = input.parse()?;
                 match ident.to_string().as_str() {
-                    AttributePropertyPhantom::KEYWORD => {
-                        opt_phantom = Some(AttributePropertyPhantom::parse(input)?);
-                    }
                     AttributePropertyGenerics::KEYWORD => {
                         opt_generics = Some(AttributePropertyGenerics::parse(input)?);
                     }
@@ -104,23 +97,12 @@ impl Parse for StateTagArgs {
             }
         }
         Ok(Self {
-            phantom: opt_phantom.unwrap_or_default(),
             generics: opt_generics.unwrap_or_default(),
             assoc: opt_assoc.unwrap_or_default(),
             label: opt_label.unwrap_or_default(),
             hidden: opt_hidden.unwrap_or_default(),
             record: opt_record.unwrap_or_default(),
         })
-    }
-}
-
-impl<IntoT> Assign<AttributePropertyPhantom, IntoT> for StateTagArgs
-where
-    IntoT: Into<AttributePropertyPhantom>,
-{
-    #[inline(always)]
-    fn assign(&mut self, component: IntoT) {
-        self.phantom = component.into()
     }
 }
 
@@ -172,16 +154,6 @@ where
     fn assign(&mut self, component: IntoT) {
         self.label = component.into()
     }
-}
-
-type AttributePropertyPhantom =
-    AttributePropertyOptionalSyn<LitBool, AttributePropertyPhantomMarker>;
-
-#[derive(Clone, Copy, Debug, Default)]
-struct AttributePropertyPhantomMarker;
-
-impl AttributePropertyComponent for AttributePropertyPhantomMarker {
-    const KEYWORD: &'static str = "phantom";
 }
 
 type AttributePropertyGenerics =
@@ -374,10 +346,6 @@ pub fn state_tag(item: TokenStream) -> TokenStream {
         syn::Data::Enum(data_enum) => {
             for item in &data_enum.variants {
                 let args = state_tag_args(&item.attrs);
-                if args.phantom.is_some() {
-                    continue;
-                }
-
                 let q_attrs = q_attrs_except(&item.attrs, vec![StateTagArgs::KEYWORD]);
                 let v_ident = &item.ident;
                 let v_fields = &item.fields;
@@ -751,9 +719,6 @@ pub fn state_tag(item: TokenStream) -> TokenStream {
         }
         syn::Data::Struct(_) => {
             let args = state_tag_args(&input.attrs);
-            if args.phantom.is_some() {
-                panic!("attribute [phantom] can only be used on enum variants.")
-            }
             if args.generics.is_some() {
                 panic!("attribute [generics] can only be used on enum variants.")
             }
