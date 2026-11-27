@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## state-m-0.9.5 - 2026-11-27
+#### Bug Fixes
+- Added trait IsRecord for conditionally disable log changes - (e7ac349) - wangjirong
+- update AsKey trait - (fd399e9) - wangjirong
+- added Default trait implementation for Reader - (eb59f13) - wangjirong
+- 修改了错误信息的打印 - (c91e8cf) - wangjirong
+
+- - -
+
 ## state-m-0.9.4 - 2026-11-23
 #### Bug Fixes
 - update trait AsState - (33da7e3) - wangjirong

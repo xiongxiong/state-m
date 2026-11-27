@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## state-m-macro-0.2.31 - 2026-11-27
+#### Bug Fixes
+- Added trait IsRecord for conditionally disable log changes - (e7ac349) - wangjirong
+
+- - -
+
 ## state-m-macro-0.2.30 - 2026-11-13
 #### Bug Fixes
 - update reader's cache_r value when init - (9254373) - wangjirong
