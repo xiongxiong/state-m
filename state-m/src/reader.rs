@@ -55,6 +55,19 @@ where
     }
 }
 
+impl<S> Default for Reader<S>
+where
+    S: AsState,
+{
+    fn default() -> Self {
+        Self {
+            inner: Inner::new(1, None),
+            cache_r: Default::default(),
+            get_ini: Arc::pin(|| Box::pin(async move { Default::default() })),
+        }
+    }
+}
+
 impl<S> Reader<S>
 where
     S: AsState,

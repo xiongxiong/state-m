@@ -1334,7 +1334,7 @@ where
 pub enum StateChangeError<T, K>
 where
     T: Debug + Into<K> + KvAssoc,
-    T::Value: Debug + Default,
+    T::Value: Debug + Default + PartialEq,
     K: AsKey,
 {
     #[error(transparent)]

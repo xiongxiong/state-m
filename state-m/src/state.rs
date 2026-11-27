@@ -6,10 +6,10 @@ use tokio::sync::mpsc;
 /// State type.
 /// * `value` - the state value.
 /// * `timestamp` - timestamp at which the current state value was created.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct State<S>
 where
-    S: Default,
+    S: Default + PartialEq,
 {
     pub value: S,
     pub timestamp: DateTime<Utc>,
@@ -17,7 +17,7 @@ where
 
 impl<S> Default for State<S>
 where
-    S: Default,
+    S: Default + PartialEq,
 {
     fn default() -> Self {
         Self {
@@ -29,7 +29,7 @@ where
 
 impl<S> Debug for State<S>
 where
-    S: Debug + Default,
+    S: Debug + Default + PartialEq,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?} | {}", self.value, self.timestamp)
@@ -38,7 +38,7 @@ where
 
 impl<S> State<S>
 where
-    S: Debug + Default,
+    S: Debug + Default + PartialEq,
 {
     pub fn new(value: S) -> Self {
         Self {
@@ -54,7 +54,7 @@ where
 #[derivative(Debug)]
 pub struct StateEvent<S>
 where
-    S: Default,
+    S: Default + PartialEq,
 {
     pub state: State<S>,
     pub(crate) is_touch: bool,
@@ -64,7 +64,7 @@ where
 
 impl<S> Default for StateEvent<S>
 where
-    S: Default,
+    S: Default + PartialEq,
 {
     fn default() -> Self {
         Self {

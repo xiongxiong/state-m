@@ -423,7 +423,7 @@ where
 #[derive(Debug, Error)]
 pub enum StateChangeError<S>
 where
-    S: Debug + Default,
+    S: Debug + Default + PartialEq,
 {
     #[error("This state is read only.")]
     StateReadOnly,
