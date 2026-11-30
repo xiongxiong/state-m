@@ -806,6 +806,22 @@ pub trait UseStateMachine: 'static + HasStateMachine {
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
         T::Value: AsState;
 
+    /// Change a tag forcefully, ignore whether the value has changed.
+    /// * `tag` - the `Tag` of the handle which you want to alter.
+    /// * `s` - the state to set.
+    async fn force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
+    where
+        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T::Value: AsState;
+
+    /// Change a tag forcefully, ignore whether the value has changed, and wait the event arriving all readers.
+    /// * `tag` - the `Tag` of the handle which you want to alter.
+    /// * `s` - the state to set.
+    async fn wait_force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
+    where
+        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T::Value: AsState;
+
     /// Alter a state in state machine.
     /// * `tag` - the `Tag` of the handle which you want to alter.
     /// * `s` - the state to set.
@@ -1148,6 +1164,22 @@ where
         T::Value: AsState,
     {
         self.state_machine().wait_touch(tag).await
+    }
+
+    async fn force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
+    where
+        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T::Value: AsState,
+    {
+        self.state_machine().force(tag, s).await
+    }
+
+    async fn wait_force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
+    where
+        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T::Value: AsState,
+    {
+        self.state_machine().wait_force(tag, s).await
     }
 
     async fn alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
