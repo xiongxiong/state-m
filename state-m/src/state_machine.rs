@@ -155,6 +155,7 @@ where
         tags.len()
     }
 
+    /// Get reader of tag.
     pub fn reader<T>(&self, tag: T) -> Result<Reader<T::Value>, GetHandleError<K>>
     where
         T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -167,6 +168,7 @@ where
         self.1.iter().map(|v| v.key().clone()).sorted().collect()
     }
 
+    /// List all tags.
     pub fn tags<T>(&self) -> Vec<T>
     where
         K: KeyIsTag<T>,
@@ -179,6 +181,7 @@ where
             .collect::<Vec<_>>()
     }
 
+    /// Get value of tag.
     pub fn value<T>(&self, tag: T) -> Result<T::Value, GetHandleError<K>>
     where
         T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -187,6 +190,7 @@ where
         Ok(self.get_handle(tag)?.value())
     }
 
+    /// Get state of tag.
     pub fn state<T>(&self, tag: T) -> Result<State<T::Value>, GetHandleError<K>>
     where
         T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -195,6 +199,7 @@ where
         Ok(self.get_handle(tag)?.state())
     }
 
+    /// Add source to state machine.
     pub async fn add_source<T>(
         &self,
         tag: T,
@@ -220,6 +225,7 @@ where
         Ok(())
     }
 
+    /// Add reader to state machine.
     pub async fn add_reader<T>(
         &self,
         tag: T,
@@ -247,6 +253,7 @@ where
         Ok(())
     }
 
+    /// Touch a tag, trigger an state event using the value same as before.
     pub async fn touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, K>>
     where
         T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -255,6 +262,7 @@ where
         Ok(self.get_handle(tag)?.touch().await?)
     }
 
+    /// Touch a tag, trigger an state event using the value which is same as before, and wait the event arriving all readers.
     pub async fn wait_touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, K>>
     where
         T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -263,6 +271,25 @@ where
         Ok(self.get_handle(tag)?.wait_touch().await?)
     }
 
+    /// Change a tag forcefully, ignore whether the value has changed.
+    pub async fn force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, K>>
+    where
+        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T::Value: AsState,
+    {
+        Ok(self.get_handle(tag)?.force(s).await?)
+    }
+
+    /// Change a tag forcefully, ignore whether the value has changed, and wait the event arriving all readers.
+    pub async fn wait_force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, K>>
+    where
+        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T::Value: AsState,
+    {
+        Ok(self.get_handle(tag)?.wait_force(s).await?)
+    }
+
+    /// Alter a tag, if the value is same as before, no state event will be triggered.
     pub async fn alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, K>>
     where
         T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -271,6 +298,7 @@ where
         Ok(self.get_handle(tag)?.alter(s).await?)
     }
 
+    /// Try to change a tag, if the current value of tag is same as the value to compare, change the tag with the new value, otherwise nothing will happen.
     pub async fn cmp_alter<T>(
         &self,
         tag: T,
@@ -284,6 +312,7 @@ where
         Ok(self.get_handle(tag)?.cmp_alter(s, s_cmp).await?)
     }
 
+    /// Alter a tag, and wait the event arriving all readers, if the value is same as before, no state event will be triggered.
     pub async fn wait_alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, K>>
     where
         T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -292,6 +321,7 @@ where
         Ok(self.get_handle(tag)?.wait_alter(s).await?)
     }
 
+    /// Try to change a tag, if the current value of tag is same as the value to compare, change the tag with the new value, and wait the event arriving all readers, otherwise nothing will happen.
     pub async fn wait_cmp_alter<T>(
         &self,
         tag: T,
@@ -305,6 +335,7 @@ where
         Ok(self.get_handle(tag)?.wait_cmp_alter(s, s_cmp).await?)
     }
 
+    /// Amend a tag, using a function which takes current value of the tag and produce new value of the tag.
     pub async fn amend<T>(
         &self,
         tag: T,
@@ -317,6 +348,8 @@ where
         Ok(self.get_handle(tag)?.amend(f).await?)
     }
 
+    /// Try to amend a tag, using a function which takes current value of the tag and produce new value of the tag,
+    /// if the current value of tag is same as the value to compare, change the tag with the new value.
     pub async fn cmp_amend<T>(
         &self,
         tag: T,
@@ -330,6 +363,7 @@ where
         Ok(self.get_handle(tag)?.cmp_amend(f, s_cmp).await?)
     }
 
+    /// Amend a tag, using a function which takes current value of the tag and produce new value of the tag, and wait the event arriving all readers.
     pub async fn wait_amend<T>(
         &self,
         tag: T,
@@ -342,6 +376,8 @@ where
         Ok(self.get_handle(tag)?.wait_amend(f).await?)
     }
 
+    /// Try to amend a tag, using a function which takes current value of the tag and produce new value of the tag,
+    /// if the current value of tag is same as the value to compare, change the tag with the new value, and wait the event arriving all readers.
     pub async fn wait_cmp_amend<T>(
         &self,
         tag: T,
@@ -355,6 +391,7 @@ where
         Ok(self.get_handle(tag)?.wait_cmp_amend(f, s_cmp).await?)
     }
 
+    /// Watch a tag, and responds to it's state events.
     pub async fn watch<T, F>(&self, tag: T, func: F) -> Result<CancellationToken, GetHandleError<K>>
     where
         T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -392,6 +429,7 @@ where
         Ok(cancel_token)
     }
 
+    /// Watch a group of tags, and responds to their state events, all of these tags should have the same associated value type.
     pub async fn watch_group<T, F>(
         &self,
         func: F,
@@ -482,6 +520,7 @@ where
         Ok(cancel_token)
     }
 
+    /// Merge readers of a group of tags into a single reader, all of these tags should have the same associated value type.
     pub async fn merge_group<T, S, F>(
         &self,
         capacity: usize,

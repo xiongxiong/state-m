@@ -284,6 +284,14 @@ where
         self.inner_change(|s| s.clone(), true, true, None).await
     }
 
+    pub async fn force(&self, s: T::Value) -> Result<(), StateChangeError<T::Value>> {
+        self.inner_change(|_| s, true, false, None).await
+    }
+
+    pub async fn wait_force(&self, s: T::Value) -> Result<(), StateChangeError<T::Value>> {
+        self.inner_change(|_| s, true, true, None).await
+    }
+
     pub async fn alter(&self, s: T::Value) -> Result<(), StateChangeError<T::Value>> {
         self.inner_change(|_| s, false, false, None).await
     }
