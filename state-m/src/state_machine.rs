@@ -520,6 +520,84 @@ where
         Ok(cancel_token)
     }
 
+    /// Influx a group of tags to get a single reader.
+    pub async fn influx_group<T>(
+        &self,
+        capacity: usize,
+    ) -> Result<Reader<T::Value>, TagGroupUsageError<K>>
+    where
+        K: KeyIsTag<T>,
+        T: 'static
+            + Clone
+            + Debug
+            + Eq
+            + std::hash::Hash
+            + Into<K>
+            + IsHidden
+            + IsRecord
+            + KvAssoc
+            + Ord
+            + PartialEq
+            + PartialOrd
+            + Send
+            + Sync
+            + TryFrom<K, Error = &'static str>
+            + Unpin,
+        T::Value: AsState,
+    {
+        let tags = self
+            .1
+            .iter()
+            .filter(|v| KeyIsTag::<T>::predicate(v.key()))
+            .map(|v| T::try_from(v.key().clone()).unwrap())
+            .sorted()
+            .collect::<Vec<_>>();
+        if tags.is_empty() {
+            return Err(TagGroupUsageError::NoTagOfTyp(
+                std::any::type_name::<T>().into(),
+            ));
+        }
+        let handles: Vec<_> = tags
+            .iter()
+            .map(|t| self.get_handle(t.clone()).unwrap())
+            .collect();
+        let mut stream_map: StreamMap<T, _> = StreamMap::new();
+        for (t, h) in tags.iter().zip(handles.iter()) {
+            stream_map.insert((*t).clone(), BroadcastStream::new(h.fanout().0));
+        }
+        let id = self.id();
+        let (tx, _) = tokio::sync::broadcast::channel(capacity);
+        let tx_c = tx.clone();
+        tokio::spawn(async move {
+            tracing::info!("{id} | merge_group -- start");
+            loop {
+                tokio::select! {
+                    r = stream_map.next() => {
+                        match r {
+                            Some((_, Ok((s_new, _)))) => {
+                                let event = StateEvent {
+                                    state: s_new,
+                                    is_touch: false,
+                                    close_handle: None,
+                                };
+                                if tx_c.send(event).is_err() {
+                                    break;
+                                }
+                            }
+                            _ => break
+                        }
+                    }
+                }
+            }
+            tracing::info!("{id} | merge_group -- close");
+        });
+        Ok(Reader::new(
+            capacity,
+            tx,
+            Arc::pin(|| Box::pin(async move { Default::default() })),
+        ))
+    }
+
     /// Merge readers of a group of tags into a single reader, all of these tags should have the same associated value type.
     pub async fn merge_group<T, S, F>(
         &self,
@@ -969,6 +1047,32 @@ pub trait UseStateMachine: 'static + HasStateMachine {
             ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
             + Send;
 
+    /// Influx a group of tags to get a single reader.
+    /// * `capacity` - the capacity of new state channel.
+    async fn influx_group<T>(
+        &self,
+        capacity: usize,
+    ) -> Result<Reader<T::Value>, TagGroupUsageError<Self::K>>
+    where
+        Self::K: KeyIsTag<T>,
+        T: 'static
+            + Clone
+            + Debug
+            + Eq
+            + std::hash::Hash
+            + Into<Self::K>
+            + IsHidden
+            + IsRecord
+            + KvAssoc
+            + Ord
+            + PartialEq
+            + PartialOrd
+            + Send
+            + Sync
+            + TryFrom<Self::K, Error = &'static str>
+            + Unpin,
+        T::Value: AsState;
+
     /// Merge states of tags in the dimension of tag type.
     /// * `capacity` - the capacity of new state channel.
     /// * `func` - how to merge states of tags of the same tag type.
@@ -1325,6 +1429,33 @@ where
             + Send,
     {
         self.state_machine().watch_group::<T, _>(func).await
+    }
+
+    async fn influx_group<T>(
+        &self,
+        capacity: usize,
+    ) -> Result<Reader<T::Value>, TagGroupUsageError<Self::K>>
+    where
+        Self::K: KeyIsTag<T>,
+        T: 'static
+            + Clone
+            + Debug
+            + Eq
+            + std::hash::Hash
+            + Into<Self::K>
+            + IsHidden
+            + IsRecord
+            + KvAssoc
+            + Ord
+            + PartialEq
+            + PartialOrd
+            + Send
+            + Sync
+            + TryFrom<Self::K, Error = &'static str>
+            + Unpin,
+        T::Value: AsState,
+    {
+        self.state_machine().influx_group::<T>(capacity).await
     }
 
     async fn merge_group<T, S, F>(
