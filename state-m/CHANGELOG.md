@@ -8,6 +8,17 @@ All notable changes to this project will be documented in this file. See [conven
 - Added 'force' function to Handler - (e8d1a8a) - wangjirong
 - Removed 'phantom' attribute. - (5c04006) - wangjirong
 #### Miscellaneous Chores
+- (**version**) 0.6.6 - (2e2980d) - wangjirong
+- (**version**) 0.6.6 - (14101a7) - wangjirong
+
+- - -
+
+## state-m-0.9.6 - 2026-12-07
+#### Bug Fixes
+- added influx_group method for state machine - (0f029cc) - wangjirong
+- Added 'force' function to Handler - (e8d1a8a) - wangjirong
+- Removed 'phantom' attribute. - (5c04006) - wangjirong
+#### Miscellaneous Chores
 - (**version**) 0.6.6 - (14101a7) - wangjirong
 
 - - -

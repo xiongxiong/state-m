@@ -2,6 +2,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## 0.6.6 - 2026-12-07
+### Package updates
+- state-m-macro bumped to state-m-macro-0.2.32
+- state-m bumped to state-m-0.9.6
+### Global changes
+#### Miscellaneous Chores
+- (**version**) 0.6.6 - (2e2980d) - wangjirong
+- (**version**) 0.6.6 - (14101a7) - wangjirong
+
+- - -
+
 ## 0.6.6 - 2026-11-30
 ### Package updates
 - state-m-macro bumped to state-m-macro-0.2.32

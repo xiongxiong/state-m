@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## state-m-macro-0.2.32 - 2026-12-07
+#### Bug Fixes
+- Removed 'phantom' attribute. - (5c04006) - wangjirong
+#### Miscellaneous Chores
+- (**version**) 0.6.6 - (2e2980d) - wangjirong
+- (**version**) 0.6.6 - (14101a7) - wangjirong
+
+- - -
+
 ## state-m-macro-0.2.32 - 2026-11-30
 #### Bug Fixes
 - Removed 'phantom' attribute. - (5c04006) - wangjirong
