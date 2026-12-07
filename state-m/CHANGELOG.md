@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## state-m-0.9.6 - 2026-12-07
+#### Bug Fixes
+- added influx_group method for state machine - (0f029cc) - wangjirong
+- Added 'force' function to Handler - (e8d1a8a) - wangjirong
+- Removed 'phantom' attribute. - (5c04006) - wangjirong
+#### Miscellaneous Chores
+- (**version**) 0.6.6 - (14101a7) - wangjirong
+
+- - -
+
 ## state-m-0.9.6 - 2026-11-30
 #### Bug Fixes
 - Added 'force' function to Handler - (e8d1a8a) - wangjirong
