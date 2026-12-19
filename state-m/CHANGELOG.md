@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## state-m-0.9.8 - 2026-12-19
+#### Bug Fixes
+- reformat some code - (72e9b2f) - wangjirong
+
+- - -
+
 ## state-m-0.9.6 - 2026-12-07
 #### Bug Fixes
 - added influx_group method for state machine - (0f029cc) - wangjirong
