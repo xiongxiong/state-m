@@ -3,7 +3,7 @@ use macro_tools::{
     return_syn_err, syn_err,
 };
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{
     Attribute, DeriveInput, Expr, Field, FieldsNamed, FieldsUnnamed, Generics, Ident, Index,
@@ -11,6 +11,7 @@ use syn::{
     parse::{Parse, ParseStream},
     parse_macro_input,
     punctuated::Punctuated,
+    spanned::Spanned,
     token::Comma,
 };
 
@@ -202,19 +203,36 @@ impl AttributePropertyComponent for AttributePropertyRecordMarker {
     const KEYWORD: &'static str = "record";
 }
 
-fn state_tag_args(attrs: &Vec<Attribute>) -> StateTagArgs {
-    for attr in attrs {
-        if attr.path().is_ident(StateTagArgs::KEYWORD) {
-            return StateTagArgs::from_meta(attr).unwrap_or_else(|e| {
-                panic!(
-                    "Unable to parse attribute [{}] : {}",
-                    StateTagArgs::KEYWORD,
-                    e
-                )
-            });
-        }
+/// Locate and parse the `#[state_tag(...)]` attribute.
+///
+/// `fallback_span` is used when the attribute itself is missing (usually the
+/// span of the variant or struct it should be attached to), so that the error
+/// points at the user's code instead of the `#[derive(StateTag)]` invocation.
+fn state_tag_args(attrs: &[Attribute], fallback_span: Span) -> syn::Result<(StateTagArgs, Span)> {
+    let attr = attrs
+        .iter()
+        .find(|attr| attr.path().is_ident(StateTagArgs::KEYWORD))
+        .ok_or_else(|| {
+            syn::Error::new(
+                fallback_span,
+                format!("Attribute `{}` is absent.", StateTagArgs::KEYWORD),
+            )
+        })?;
+    // Errors produced by parsing already carry precise spans inside the
+    // attribute (e.g. an unknown property), so propagate them unchanged.
+    let args = StateTagArgs::from_meta(attr)?;
+    // `attr.span()` falls back to the leading `#` on stable Rust because the
+    // tokens cannot be joined; the path (`state_tag`) is the useful anchor.
+    Ok((args, attr.path().span()))
+}
+
+/// Accumulate errors so that all problems are reported in one compilation pass
+/// instead of stopping at the first one.
+fn push_error(acc: &mut Option<syn::Error>, e: syn::Error) {
+    match acc {
+        Some(existing) => existing.combine(e),
+        None => *acc = Some(e),
     }
-    panic!("Attribute {} is absent.", StateTagArgs::KEYWORD);
 }
 
 fn attrs_except(attrs: &Vec<Attribute>, excepts: Vec<&str>) -> Vec<Attribute> {
@@ -239,6 +257,15 @@ fn q_attrs_except(attrs: &Vec<Attribute>, excepts: Vec<&str>) -> TokenStream2 {
 #[proc_macro_derive(StateTag, attributes(state_tag))]
 pub fn state_tag(item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
+    match state_tag_impl(input) {
+        Ok(tokens) => tokens.into(),
+        // Emits `compile_error!` with the spans recorded in the error, which
+        // rustc renders against the user's source instead of the derive.
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+fn state_tag_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
     let i_ident = &input.ident;
     let i_vis = &input.vis;
     let i_gene = &input.generics;
@@ -342,14 +369,37 @@ pub fn state_tag(item: TokenStream) -> TokenStream {
         None => quote! {},
     };
     let mut quotes: Vec<_> = Vec::new();
+    let mut errors: Option<syn::Error> = None;
     match input.data {
         syn::Data::Enum(data_enum) => {
             for item in &data_enum.variants {
-                let args = state_tag_args(&item.attrs);
-                let q_attrs = q_attrs_except(&item.attrs, vec![StateTagArgs::KEYWORD]);
                 let v_ident = &item.ident;
+                let (args, attr_span) = match state_tag_args(&item.attrs, v_ident.span()) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        push_error(&mut errors, e);
+                        continue;
+                    }
+                };
+                let assoc_typ = match args.clone().assoc.internal() {
+                    Some(typ) => typ,
+                    None => {
+                        push_error(
+                            &mut errors,
+                            syn::Error::new(
+                                attr_span,
+                                format!(
+                                    "Attribute property '{}' is necessary.",
+                                    AttributePropertyAssocMarker::KEYWORD
+                                ),
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                let q_attrs = q_attrs_except(&item.attrs, vec![StateTagArgs::KEYWORD]);
                 let v_fields = &item.fields;
-                let t_name = format_ident!("{}{}", i_ident, v_ident);
+                let t_name = format_ident!("{}{}", i_ident, v_ident, span = v_ident.span());
                 let t_name_str = format!("{}{}", i_ident, v_ident);
                 let (q, q_t_g_args, q_t_where) = match v_fields {
                     syn::Fields::Named(fields) => {
@@ -604,18 +654,11 @@ pub fn state_tag(item: TokenStream) -> TokenStream {
                 quotes.push(q_try_from);
 
                 // KvAssoc
-                if let Some(typ) = args.clone().assoc.internal() {
-                    quotes.push(quote! {
-                        impl #q_t_g_args KvAssoc for #t_name #q_t_g_args #q_t_where {
-                            type Value = #typ;
-                        }
-                    });
-                } else {
-                    panic!(
-                        "Attribute property '{}' is necessary.",
-                        AttributePropertyAssocMarker::KEYWORD
-                    );
-                }
+                quotes.push(quote! {
+                    impl #q_t_g_args KvAssoc for #t_name #q_t_g_args #q_t_where {
+                        type Value = #assoc_typ;
+                    }
+                });
 
                 // IsHidden
                 let q_is_hidden = match args.hidden.internal() {
@@ -718,11 +761,25 @@ pub fn state_tag(item: TokenStream) -> TokenStream {
             }
         }
         syn::Data::Struct(_) => {
-            let args = state_tag_args(&input.attrs);
+            let (args, attr_span) = state_tag_args(&input.attrs, input.ident.span())?;
             if args.generics.is_some() {
-                panic!("attribute [generics] can only be used on enum variants.")
+                return Err(syn::Error::new_spanned(
+                    &input.ident,
+                    "attribute [generics] can only be used on enum variants.",
+                ));
             }
-            let typ = args.clone().assoc.internal();
+            let typ = match args.clone().assoc.internal() {
+                Some(typ) => typ,
+                None => {
+                    return Err(syn::Error::new(
+                        attr_span,
+                        format!(
+                            "Attribute property '{}' is necessary.",
+                            AttributePropertyAssocMarker::KEYWORD
+                        ),
+                    ));
+                }
+            };
             quotes.push(quote! {
                 impl #q_i_g_args KvAssoc for #i_ident #q_i_g_args #i_where {
                     type Value = #typ;
@@ -743,12 +800,19 @@ pub fn state_tag(item: TokenStream) -> TokenStream {
                 }
             });
         }
-        _ => panic!("Not supported."),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                &input.ident,
+                "StateTag can only be derived for enums and structs.",
+            ));
+        }
     };
-    quote! {
-        #(#quotes)*
+    if let Some(e) = errors {
+        return Err(e);
     }
-    .into()
+    Ok(quote! {
+        #(#quotes)*
+    })
 }
 
 #[proc_macro]
