@@ -335,7 +335,7 @@ where
         &self,
         f: impl FnOnce(T::Value) -> T::Value,
     ) -> Result<(), StateChangeError<T::Value>> {
-        self.inner_change(f, false, false, None).await
+        self.inner_change(f, false, true, None).await
     }
 
     pub async fn wait_cmp_amend(
@@ -343,7 +343,7 @@ where
         f: impl FnOnce(T::Value) -> T::Value,
         s_cmp: T::Value,
     ) -> Result<(), StateChangeError<T::Value>> {
-        self.inner_change(f, false, false, Some(s_cmp)).await
+        self.inner_change(f, false, true, Some(s_cmp)).await
     }
 
     pub fn fanout(
