@@ -125,7 +125,10 @@ mod tests {
     #[tokio::test]
     async fn test_debug_state() -> Result<()> {
         let sm: Arc<StateMachine<Tag<TagS, TagS, ()>>> = Default::default();
-        assert_eq!("", &format!("{sm:?}"));
+        assert_eq!(" | keys - 0", format!("{sm:?}"));
+
+        let sm = StateMachine::<Tag<TagS, TagS, ()>>::new("sm");
+        assert_eq!("sm | keys - 0", format!("{sm:?}"));
         Ok(())
     }
 

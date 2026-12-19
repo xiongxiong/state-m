@@ -892,7 +892,7 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
             #(#decl_vars)*
             tokio::spawn(async move {
                 loop {
-                    select! {
+                    tokio::select! {
                         #(#sel_branches)*
                     }
                 }
@@ -900,15 +900,12 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
             let pass_checks: Vec<_> = itertools::concat(vec![
                 #(#pc_params)*
             ]);
-            Reader {
-                inner: Inner {
-                    capacity,
-                    sender: tx,
-                    pass_checks: Arc::new(pass_checks),
-                },
-                cache_r: Default::default(),
-                get_ini: Arc::pin(|| Box::pin(async move { T::default() })),
-            }
+            Reader::from_parts(
+                capacity,
+                tx,
+                Arc::new(pass_checks),
+                Arc::pin(|| Box::pin(async move { T::default() })),
+            )
         }
     }
     .into()

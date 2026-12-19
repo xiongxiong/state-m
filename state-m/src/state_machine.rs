@@ -25,6 +25,14 @@ type Id = String;
 type Hidden = bool;
 /// The label of handle.
 type Label = String;
+/// State change stream of a single handle.
+type Fanout<S> = BroadcastStream<(State<S>, State<S>)>;
+/// Handles of one tag type plus their merged event stream.
+type GroupHandles<T> = (
+    Vec<T>,
+    Vec<ArcHandle<T>>,
+    StreamMap<T, Fanout<<T as KvAssoc>::Value>>,
+);
 
 /// StateMachine: data structure to store handles.
 /// * `K` - the `Tag` type to distinguish different handles.
@@ -429,6 +437,52 @@ where
         Ok(cancel_token)
     }
 
+    /// Collect all handles of tag type `T` together with a merged stream of
+    /// their state events. Shared by the group-oriented operations.
+    fn group_handles<T>(&self) -> Result<GroupHandles<T>, TagGroupUsageError<K>>
+    where
+        K: KeyIsTag<T>,
+        T: 'static
+            + Clone
+            + Debug
+            + Eq
+            + std::hash::Hash
+            + Into<K>
+            + IsHidden
+            + IsRecord
+            + KvAssoc
+            + Ord
+            + PartialEq
+            + PartialOrd
+            + Send
+            + Sync
+            + TryFrom<K, Error = &'static str>
+            + Unpin,
+        T::Value: AsState,
+    {
+        let tags = self
+            .1
+            .iter()
+            .filter(|v| KeyIsTag::<T>::predicate(v.key()))
+            .map(|v| T::try_from(v.key().clone()).unwrap())
+            .sorted()
+            .collect::<Vec<_>>();
+        if tags.is_empty() {
+            return Err(TagGroupUsageError::NoTagOfTyp(
+                std::any::type_name::<T>().into(),
+            ));
+        }
+        let handles: Vec<_> = tags
+            .iter()
+            .map(|t| self.get_handle(t.clone()).unwrap())
+            .collect();
+        let mut stream_map: StreamMap<T, Fanout<T::Value>> = StreamMap::new();
+        for (t, h) in tags.iter().zip(handles.iter()) {
+            stream_map.insert((*t).clone(), BroadcastStream::new(h.fanout().0));
+        }
+        Ok((tags, handles, stream_map))
+    }
+
     /// Watch a group of tags, and responds to their state events, all of these tags should have the same associated value type.
     pub async fn watch_group<T, F>(
         &self,
@@ -459,26 +513,7 @@ where
             ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
             + Send,
     {
-        let tags = self
-            .1
-            .iter()
-            .filter(|v| KeyIsTag::<T>::predicate(v.key()))
-            .map(|v| T::try_from(v.key().clone()).unwrap())
-            .sorted()
-            .collect::<Vec<_>>();
-        if tags.is_empty() {
-            return Err(TagGroupUsageError::NoTagOfTyp(
-                std::any::type_name::<T>().into(),
-            ));
-        }
-        let handles: Vec<_> = tags
-            .iter()
-            .map(|t| self.get_handle(t.clone()).unwrap())
-            .collect();
-        let mut stream_map: StreamMap<T, _> = StreamMap::new();
-        for (t, h) in tags.iter().zip(handles.iter()) {
-            stream_map.insert((*t).clone(), BroadcastStream::new(h.fanout().0));
-        }
+        let (tags, handles, mut stream_map) = self.group_handles::<T>()?;
         let get_all_states = move || {
             let states = tags
                 .iter()
@@ -545,48 +580,20 @@ where
             + Unpin,
         T::Value: AsState,
     {
-        let tags = self
-            .1
-            .iter()
-            .filter(|v| KeyIsTag::<T>::predicate(v.key()))
-            .map(|v| T::try_from(v.key().clone()).unwrap())
-            .sorted()
-            .collect::<Vec<_>>();
-        if tags.is_empty() {
-            return Err(TagGroupUsageError::NoTagOfTyp(
-                std::any::type_name::<T>().into(),
-            ));
-        }
-        let handles: Vec<_> = tags
-            .iter()
-            .map(|t| self.get_handle(t.clone()).unwrap())
-            .collect();
-        let mut stream_map: StreamMap<T, _> = StreamMap::new();
-        for (t, h) in tags.iter().zip(handles.iter()) {
-            stream_map.insert((*t).clone(), BroadcastStream::new(h.fanout().0));
-        }
+        let (_, _, mut stream_map) = self.group_handles::<T>()?;
         let id = self.id();
         let (tx, _) = tokio::sync::broadcast::channel(capacity);
         let tx_c = tx.clone();
         tokio::spawn(async move {
             tracing::info!("{id} | merge_group -- start");
-            loop {
-                tokio::select! {
-                    r = stream_map.next() => {
-                        match r {
-                            Some((_, Ok((s_new, _)))) => {
-                                let event = StateEvent {
-                                    state: s_new,
-                                    is_touch: false,
-                                    close_handle: None,
-                                };
-                                if tx_c.send(event).is_err() {
-                                    break;
-                                }
-                            }
-                            _ => break
-                        }
-                    }
+            while let Some((_, Ok((s_new, _)))) = stream_map.next().await {
+                let event = StateEvent {
+                    state: s_new,
+                    is_touch: false,
+                    close_handle: None,
+                };
+                if tx_c.send(event).is_err() {
+                    break;
                 }
             }
             tracing::info!("{id} | merge_group -- close");
@@ -615,6 +622,7 @@ where
             + IsHidden
             + IsRecord
             + KvAssoc
+            + Ord
             + PartialEq
             + Send
             + Sync
@@ -624,25 +632,7 @@ where
         S: AsState,
         F: 'static + Fn(Vec<(T, T::Value)>) -> S + Send,
     {
-        let tags = self
-            .1
-            .iter()
-            .filter(|v| KeyIsTag::<T>::predicate(v.key()))
-            .map(|v| T::try_from(v.key().clone()).unwrap())
-            .collect::<Vec<_>>();
-        if tags.is_empty() {
-            return Err(TagGroupUsageError::NoTagOfTyp(
-                std::any::type_name::<T>().into(),
-            ));
-        }
-        let handles: Vec<_> = tags
-            .iter()
-            .map(|t| self.get_handle(t.clone()).unwrap())
-            .collect();
-        let mut stream_map: StreamMap<T, _> = StreamMap::new();
-        for (t, h) in tags.iter().zip(handles.iter()) {
-            stream_map.insert((*t).clone(), BroadcastStream::new(h.fanout().0));
-        }
+        let (tags, handles, mut stream_map) = self.group_handles::<T>()?;
         let get_all_states = move || {
             tags.iter()
                 .zip(handles.iter())
@@ -654,28 +644,19 @@ where
         let tx_c = tx.clone();
         tokio::spawn(async move {
             tracing::info!("{id} | merge_group -- start");
-            loop {
-                tokio::select! {
-                    r = stream_map.next() => {
-                        match r {
-                            Some((_, Ok(_))) => {
-                                let states = get_all_states();
-                                let value = func(states);
-                                let event = StateEvent {
-                                    state: State {
-                                        value,
-                                        timestamp: chrono::Utc::now(),
-                                    },
-                                    is_touch: false,
-                                    close_handle: None,
-                                };
-                                if tx_c.send(event).is_err() {
-                                    break;
-                                }
-                            }
-                            _ => break
-                        }
-                    }
+            while let Some((_, Ok(_))) = stream_map.next().await {
+                let states = get_all_states();
+                let value = func(states);
+                let event = StateEvent {
+                    state: State {
+                        value,
+                        timestamp: chrono::Utc::now(),
+                    },
+                    is_touch: false,
+                    close_handle: None,
+                };
+                if tx_c.send(event).is_err() {
+                    break;
                 }
             }
             tracing::info!("{id} | merge_group -- close");
@@ -786,13 +767,16 @@ pub trait HasStateMachine {
 }
 
 #[async_trait]
-pub trait UseStateMachine: 'static + HasStateMachine {
+pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// Judge if a Tag for state machine is a Source or Reader.
     /// * `tag` - the `Tag` of the source.
     fn is_source<T>(&self, tag: T) -> Result<bool, GetHandleError<Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
+        T::Value: AsState,
+    {
+        self.state_machine().is_source(tag)
+    }
 
     /// Add state source into state machine.
     /// * `tag` - the `Tag` of the source.
@@ -806,7 +790,12 @@ pub trait UseStateMachine: 'static + HasStateMachine {
     ) -> Result<(), AddHandleError<Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
+        T::Value: AsState,
+    {
+        self.state_machine()
+            .add_source(tag, capacity, pass_checks)
+            .await
+    }
 
     /// Add state reader into state machine.
     /// * `tag` - the `Tag` of the reader.
@@ -818,369 +807,13 @@ pub trait UseStateMachine: 'static + HasStateMachine {
     ) -> Result<(), AddHandleError<Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
+        T::Value: AsState,
+    {
+        self.state_machine().add_reader(tag, reader).await
+    }
 
     /// Delete state handle (source or reader) from state machine.
     /// * `tag` - the `Tag` of the handle to be deleted.
-    fn del_handle<T>(&self, tag: &T) -> Result<bool, GetHandleError<Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// If there is a handle (source or reader) in state machine for a tag.
-    /// * `tag` - the `Tag` to find handle associated with it.
-    fn has_handle<T>(&self, tag: &T) -> bool
-    where
-        T: Clone + Into<Self::K>;
-
-    /// Count handles of tag type T.
-    fn count_handles<T>(&self) -> usize
-    where
-        Self::K: KeyIsTag<T>,
-        T: Clone + TryFrom<Self::K>,
-        <T as TryFrom<Self::K>>::Error: Debug;
-
-    /// Get a new reader from state machine, which will receive state change events individually.
-    /// * `tag` - the `Tag` of the handle which you want to get a reader from it.
-    fn reader<T>(&self, tag: T) -> Result<Reader<T::Value>, GetHandleError<Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Get all keys of state machine.
-    fn keys(&self) -> Vec<Self::K>;
-
-    /// Get all tags of type T.
-    fn tags<T>(&self) -> Vec<T>
-    where
-        Self::K: KeyIsTag<T>,
-        T: Into<Self::K> + TryFrom<Self::K, Error = &'static str>;
-
-    /// Get current state value of a tag in state machine.
-    /// * `tag` - the `Tag` of the handle which you want to get state value from it.
-    fn value<T>(&self, tag: T) -> Result<T::Value, GetHandleError<Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Get current state of a tag in state machine.
-    /// * `tag` - the `Tag` of the handle which you want to get state from it.
-    fn state<T>(&self, tag: T) -> Result<State<T::Value>, GetHandleError<Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Trigger a state change event, but doesn't change the state value.
-    /// * `tag` - the `Tag` of the handle which you want to touch.
-    async fn touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Trigger a state change event, but doesn't change the state value, and wait for all readers finishing responding actions.
-    /// * `tag` - the `Tag` of the handle which you want to touch.
-    async fn wait_touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Change a tag forcefully, ignore whether the value has changed.
-    /// * `tag` - the `Tag` of the handle which you want to alter.
-    /// * `s` - the state to set.
-    async fn force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Change a tag forcefully, ignore whether the value has changed, and wait the event arriving all readers.
-    /// * `tag` - the `Tag` of the handle which you want to alter.
-    /// * `s` - the state to set.
-    async fn wait_force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Alter a state in state machine.
-    /// * `tag` - the `Tag` of the handle which you want to alter.
-    /// * `s` - the state to set.
-    async fn alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Alter a state in state machine.
-    /// * `tag` - the `Tag` of the handle which you want to alter.
-    /// * `s` - the state to set.
-    /// * `s_cmp` - the state to compare before set, if it is not the same as the current state, state will stay untouched.
-    async fn cmp_alter<T>(
-        &self,
-        tag: T,
-        s: T::Value,
-        s_cmp: T::Value,
-    ) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Alter a state in state machine, and wait for all readers finishing responding actions.
-    /// * `tag` - the `Tag` of the handle which you want to alter.
-    /// * `s` - the state to set.
-    async fn wait_alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Alter a state in state machine, and wait for all readers finishing responding actions.
-    /// * `tag` - the `Tag` of the handle which you want to alter.
-    /// * `s` - the state to set.
-    /// * `s_cmp` - the state to compare before set, if it is not the same as the current state, state will stay untouched.
-    async fn wait_cmp_alter<T>(
-        &self,
-        tag: T,
-        s: T::Value,
-        s_cmp: T::Value,
-    ) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value.
-    /// * `tag` - the `Tag` of the handle which you want to amend.
-    /// * `f` - the closure to be used on the current state to get a new state.
-    async fn amend<T>(
-        &self,
-        tag: T,
-        f: impl FnOnce(T::Value) -> T::Value + Send,
-    ) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value.
-    /// * `tag` - the `Tag` of the handle which you want to amend.
-    /// * `f` - the closure to be used on the current state to get a new state.
-    /// * `s_cmp` - the state to compare before set, if it is not the same as the current state, state will stay untouched.
-    async fn cmp_amend<T>(
-        &self,
-        tag: T,
-        f: impl FnOnce(T::Value) -> T::Value + Send,
-        s_cmp: T::Value,
-    ) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value, and wait for all readers finishing responding actions.
-    /// * `tag` - the `Tag` of the handle which you want to amend.
-    /// * `f` - the closure to be used on the current state to get a new state.
-    async fn wait_amend<T>(
-        &self,
-        tag: T,
-        f: impl FnOnce(T::Value) -> T::Value + Send,
-    ) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value, and wait for all readers finishing responding actions.
-    /// * `tag` - the `Tag` of the handle which you want to amend.
-    /// * `f` - the closure to be used on the current state to get a new state.
-    /// * `s_cmp` - the state to compare before set, if it is not the same as the current state, state will stay untouched.
-    async fn wait_cmp_amend<T>(
-        &self,
-        tag: T,
-        f: impl FnOnce(T::Value) -> T::Value + Send,
-        s_cmp: T::Value,
-    ) -> Result<(), StateChangeError<T, Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState;
-
-    /// Get debug state of state machine, ordered by tag.
-    fn debug_state(&self) -> Vec<DebugState>;
-
-    /// Watch a state handle, responding to state change events.
-    /// * `tag` - the 'Tag' of the state handle.
-    /// * `func` - the function used to handle state change events.
-    async fn watch<T, F>(
-        &self,
-        tag: T,
-        func: F,
-    ) -> Result<CancellationToken, GetHandleError<Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState,
-        F: 'static
-            + Fn(
-                (T, StateChange<T::Value>),
-            ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
-            + Send;
-
-    /// Watch states of tags in the dimension of tag type.
-    /// * `func` - how to respond to state change events of tags of the same tag type.
-    async fn watch_group<T, F>(
-        &self,
-        func: F,
-    ) -> Result<CancellationToken, TagGroupUsageError<Self::K>>
-    where
-        Self::K: KeyIsTag<T>,
-        T: 'static
-            + Clone
-            + Debug
-            + Eq
-            + std::hash::Hash
-            + Into<Self::K>
-            + IsHidden
-            + IsRecord
-            + KvAssoc
-            + Ord
-            + PartialEq
-            + PartialOrd
-            + Send
-            + Sync
-            + TryFrom<Self::K, Error = &'static str>
-            + Unpin,
-        T::Value: AsState,
-        F: 'static
-            + Fn(
-                Vec<(T, StateChange<T::Value>)>,
-            ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
-            + Send;
-
-    /// Influx a group of tags to get a single reader.
-    /// * `capacity` - the capacity of new state channel.
-    async fn influx_group<T>(
-        &self,
-        capacity: usize,
-    ) -> Result<Reader<T::Value>, TagGroupUsageError<Self::K>>
-    where
-        Self::K: KeyIsTag<T>,
-        T: 'static
-            + Clone
-            + Debug
-            + Eq
-            + std::hash::Hash
-            + Into<Self::K>
-            + IsHidden
-            + IsRecord
-            + KvAssoc
-            + Ord
-            + PartialEq
-            + PartialOrd
-            + Send
-            + Sync
-            + TryFrom<Self::K, Error = &'static str>
-            + Unpin,
-        T::Value: AsState;
-
-    /// Merge states of tags in the dimension of tag type.
-    /// * `capacity` - the capacity of new state channel.
-    /// * `func` - how to merge states of tags of the same tag type.
-    async fn merge_group<T, S, F>(
-        &self,
-        capacity: usize,
-        func: F,
-    ) -> Result<Reader<S>, TagGroupUsageError<Self::K>>
-    where
-        Self::K: KeyIsTag<T>,
-        T: 'static
-            + Clone
-            + Debug
-            + Eq
-            + std::hash::Hash
-            + Into<Self::K>
-            + IsHidden
-            + IsRecord
-            + KvAssoc
-            + PartialEq
-            + Send
-            + Sync
-            + TryFrom<Self::K, Error = &'static str>
-            + Unpin,
-        T::Value: AsState,
-        S: AsState,
-        F: 'static + Fn(Vec<(T, T::Value)>) -> S + Send;
-
-    watch_decl!(2);
-    watch_decl!(3);
-    watch_decl!(4);
-    watch_decl!(5);
-    watch_decl!(6);
-    watch_decl!(7);
-    watch_decl!(8);
-    watch_decl!(9);
-    watch_decl!(10);
-
-    merge_reader_decl!(2);
-    merge_reader_decl!(3);
-    merge_reader_decl!(4);
-    merge_reader_decl!(5);
-    merge_reader_decl!(6);
-    merge_reader_decl!(7);
-    merge_reader_decl!(8);
-    merge_reader_decl!(9);
-    merge_reader_decl!(10);
-
-    split_reader_decl!(2);
-    split_reader_decl!(3);
-    split_reader_decl!(4);
-    split_reader_decl!(5);
-    split_reader_decl!(6);
-    split_reader_decl!(7);
-    split_reader_decl!(8);
-    split_reader_decl!(9);
-    split_reader_decl!(10);
-
-    watch_group_decl!(2);
-    watch_group_decl!(3);
-    watch_group_decl!(4);
-    watch_group_decl!(5);
-    watch_group_decl!(6);
-    watch_group_decl!(7);
-    watch_group_decl!(8);
-    watch_group_decl!(9);
-    watch_group_decl!(10);
-
-    merge_group_decl!(2);
-    merge_group_decl!(3);
-    merge_group_decl!(4);
-    merge_group_decl!(5);
-    merge_group_decl!(6);
-    merge_group_decl!(7);
-    merge_group_decl!(8);
-    merge_group_decl!(9);
-    merge_group_decl!(10);
-}
-
-#[async_trait]
-impl<M> UseStateMachine for M
-where
-    M: 'static + HasStateMachine + Send + Sync,
-{
-    fn is_source<T>(&self, tag: T) -> Result<bool, GetHandleError<Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState,
-    {
-        self.state_machine().is_source(tag)
-    }
-
-    async fn add_source<T>(
-        &self,
-        tag: T,
-        capacity: usize,
-        pass_checks: Option<Vec<Arc<dyn AsPassCheck + Send + Sync>>>,
-    ) -> Result<(), AddHandleError<Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState,
-    {
-        self.state_machine()
-            .add_source(tag.clone(), capacity, pass_checks)
-            .await?;
-        Ok(())
-    }
-
     fn del_handle<T>(&self, tag: &T) -> Result<bool, GetHandleError<Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1189,6 +822,8 @@ where
         self.state_machine().del_handle(tag)
     }
 
+    /// If there is a handle (source or reader) in state machine for a tag.
+    /// * `tag` - the `Tag` to find handle associated with it.
     fn has_handle<T>(&self, tag: &T) -> bool
     where
         T: Clone + Into<Self::K>,
@@ -1196,6 +831,7 @@ where
         self.state_machine().has_handle(tag)
     }
 
+    /// Count handles of tag type T.
     fn count_handles<T>(&self) -> usize
     where
         Self::K: KeyIsTag<T>,
@@ -1205,6 +841,8 @@ where
         self.state_machine().count_handles()
     }
 
+    /// Get a new reader from state machine, which will receive state change events individually.
+    /// * `tag` - the `Tag` of the handle which you want to get a reader from it.
     fn reader<T>(&self, tag: T) -> Result<Reader<T::Value>, GetHandleError<Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1213,23 +851,12 @@ where
         self.state_machine().reader(tag)
     }
 
-    async fn add_reader<T>(
-        &self,
-        tag: T,
-        reader: Reader<T::Value>,
-    ) -> Result<(), AddHandleError<Self::K>>
-    where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
-        T::Value: AsState,
-    {
-        self.state_machine().add_reader(tag, reader).await?;
-        Ok(())
-    }
-
+    /// Get all keys of state machine.
     fn keys(&self) -> Vec<Self::K> {
         self.state_machine().keys()
     }
 
+    /// Get all tags of type T.
     fn tags<T>(&self) -> Vec<T>
     where
         Self::K: KeyIsTag<T>,
@@ -1238,6 +865,8 @@ where
         self.state_machine().tags::<T>()
     }
 
+    /// Get current state value of a tag in state machine.
+    /// * `tag` - the `Tag` of the handle which you want to get state value from it.
     fn value<T>(&self, tag: T) -> Result<T::Value, GetHandleError<Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1246,6 +875,8 @@ where
         self.state_machine().value(tag)
     }
 
+    /// Get current state of a tag in state machine.
+    /// * `tag` - the `Tag` of the handle which you want to get state from it.
     fn state<T>(&self, tag: T) -> Result<State<T::Value>, GetHandleError<Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1254,6 +885,8 @@ where
         self.state_machine().state(tag)
     }
 
+    /// Trigger a state change event, but doesn't change the state value.
+    /// * `tag` - the `Tag` of the handle which you want to touch.
     async fn touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1262,6 +895,8 @@ where
         self.state_machine().touch(tag).await
     }
 
+    /// Trigger a state change event, but doesn't change the state value, and wait for all readers finishing responding actions.
+    /// * `tag` - the `Tag` of the handle which you want to touch.
     async fn wait_touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1270,6 +905,9 @@ where
         self.state_machine().wait_touch(tag).await
     }
 
+    /// Change a tag forcefully, ignore whether the value has changed.
+    /// * `tag` - the `Tag` of the handle which you want to alter.
+    /// * `s` - the state to set.
     async fn force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1278,6 +916,9 @@ where
         self.state_machine().force(tag, s).await
     }
 
+    /// Change a tag forcefully, ignore whether the value has changed, and wait the event arriving all readers.
+    /// * `tag` - the `Tag` of the handle which you want to alter.
+    /// * `s` - the state to set.
     async fn wait_force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1286,6 +927,9 @@ where
         self.state_machine().wait_force(tag, s).await
     }
 
+    /// Alter a state in state machine.
+    /// * `tag` - the `Tag` of the handle which you want to alter.
+    /// * `s` - the state to set.
     async fn alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1294,6 +938,10 @@ where
         self.state_machine().alter(tag, s).await
     }
 
+    /// Alter a state in state machine.
+    /// * `tag` - the `Tag` of the handle which you want to alter.
+    /// * `s` - the state to set.
+    /// * `s_cmp` - the state to compare before set, if it is not the same as the current state, state will stay untouched.
     async fn cmp_alter<T>(
         &self,
         tag: T,
@@ -1307,6 +955,9 @@ where
         self.state_machine().cmp_alter(tag, s, s_cmp).await
     }
 
+    /// Alter a state in state machine, and wait for all readers finishing responding actions.
+    /// * `tag` - the `Tag` of the handle which you want to alter.
+    /// * `s` - the state to set.
     async fn wait_alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1315,6 +966,10 @@ where
         self.state_machine().wait_alter(tag, s).await
     }
 
+    /// Alter a state in state machine, and wait for all readers finishing responding actions.
+    /// * `tag` - the `Tag` of the handle which you want to alter.
+    /// * `s` - the state to set.
+    /// * `s_cmp` - the state to compare before set, if it is not the same as the current state, state will stay untouched.
     async fn wait_cmp_alter<T>(
         &self,
         tag: T,
@@ -1328,6 +983,9 @@ where
         self.state_machine().wait_cmp_alter(tag, s, s_cmp).await
     }
 
+    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value.
+    /// * `tag` - the `Tag` of the handle which you want to amend.
+    /// * `f` - the closure to be used on the current state to get a new state.
     async fn amend<T>(
         &self,
         tag: T,
@@ -1340,6 +998,10 @@ where
         self.state_machine().amend(tag, f).await
     }
 
+    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value.
+    /// * `tag` - the `Tag` of the handle which you want to amend.
+    /// * `f` - the closure to be used on the current state to get a new state.
+    /// * `s_cmp` - the state to compare before set, if it is not the same as the current state, state will stay untouched.
     async fn cmp_amend<T>(
         &self,
         tag: T,
@@ -1353,6 +1015,9 @@ where
         self.state_machine().cmp_amend(tag, f, s_cmp).await
     }
 
+    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value, and wait for all readers finishing responding actions.
+    /// * `tag` - the `Tag` of the handle which you want to amend.
+    /// * `f` - the closure to be used on the current state to get a new state.
     async fn wait_amend<T>(
         &self,
         tag: T,
@@ -1365,6 +1030,10 @@ where
         self.state_machine().wait_amend(tag, f).await
     }
 
+    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value, and wait for all readers finishing responding actions.
+    /// * `tag` - the `Tag` of the handle which you want to amend.
+    /// * `f` - the closure to be used on the current state to get a new state.
+    /// * `s_cmp` - the state to compare before set, if it is not the same as the current state, state will stay untouched.
     async fn wait_cmp_amend<T>(
         &self,
         tag: T,
@@ -1378,10 +1047,14 @@ where
         self.state_machine().wait_cmp_amend(tag, f, s_cmp).await
     }
 
+    /// Get debug state of state machine, ordered by tag.
     fn debug_state(&self) -> Vec<DebugState> {
         self.state_machine().debug_state()
     }
 
+    /// Watch a state handle, responding to state change events.
+    /// * `tag` - the 'Tag' of the state handle.
+    /// * `func` - the function used to handle state change events.
     async fn watch<T, F>(
         &self,
         tag: T,
@@ -1399,6 +1072,8 @@ where
         self.state_machine().watch(tag, func).await
     }
 
+    /// Watch states of tags in the dimension of tag type.
+    /// * `func` - how to respond to state change events of tags of the same tag type.
     async fn watch_group<T, F>(
         &self,
         func: F,
@@ -1431,6 +1106,8 @@ where
         self.state_machine().watch_group::<T, _>(func).await
     }
 
+    /// Influx a group of tags to get a single reader.
+    /// * `capacity` - the capacity of new state channel.
     async fn influx_group<T>(
         &self,
         capacity: usize,
@@ -1458,6 +1135,9 @@ where
         self.state_machine().influx_group::<T>(capacity).await
     }
 
+    /// Merge states of tags in the dimension of tag type.
+    /// * `capacity` - the capacity of new state channel.
+    /// * `func` - how to merge states of tags of the same tag type.
     async fn merge_group<T, S, F>(
         &self,
         capacity: usize,
@@ -1474,6 +1154,7 @@ where
             + IsHidden
             + IsRecord
             + KvAssoc
+            + Ord
             + PartialEq
             + Send
             + Sync
@@ -1536,6 +1217,9 @@ where
     merge_group_impl!(9);
     merge_group_impl!(10);
 }
+
+#[async_trait]
+impl<M> UseStateMachine for M where M: 'static + HasStateMachine + Send + Sync {}
 
 /// StateChangeError
 #[derive(Debug, Error)]

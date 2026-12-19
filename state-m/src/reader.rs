@@ -1,5 +1,6 @@
 use crate::{
     AsState,
+    barrier::AsPassCheck,
     inner::Inner,
     state::{State, StateEvent},
 };
@@ -10,10 +11,7 @@ use std::{
     pin::Pin,
     sync::{Arc, RwLock},
 };
-use tokio::{
-    select,
-    sync::broadcast::{Sender, channel, error::RecvError},
-};
+use tokio::sync::broadcast::{Sender, channel, error::RecvError};
 use tokio_stream::{StreamExt as _, StreamMap, wrappers::BroadcastStream};
 
 pub type GetIni<S> = Pin<Arc<dyn Fn() -> Pin<Box<dyn Future<Output = S> + Send>> + Send + Sync>>;
@@ -81,11 +79,22 @@ where
     }
 
     pub(crate) fn new(capacity: usize, sender: Sender<StateEvent<S>>, get_ini: GetIni<S>) -> Self {
+        Self::from_parts(capacity, sender, Default::default(), get_ini)
+    }
+
+    /// Build a reader from an already constructed channel, preserving the
+    /// upstream pass checks (doors / barriers).
+    pub(crate) fn from_parts(
+        capacity: usize,
+        sender: Sender<StateEvent<S>>,
+        pass_checks: Arc<Vec<Arc<dyn AsPassCheck + Send + Sync>>>,
+        get_ini: GetIni<S>,
+    ) -> Self {
         Self {
             inner: Inner {
                 capacity,
                 sender,
-                pass_checks: Default::default(),
+                pass_checks,
             },
             cache_r: Default::default(),
             get_ini,
@@ -128,61 +137,7 @@ where
         T: AsState,
         F: Fn(S) -> T + Send + Sync + 'static,
     {
-        let (tx, _) = channel(self.inner.capacity);
-        let tx_c = tx.clone();
-        let mut rx_o = self.inner.sender.subscribe();
-        let arc_f = Arc::new(f);
-        let arc_f_c = arc_f.clone();
-        tokio::spawn(async move {
-            loop {
-                select! {
-                    res = rx_o.recv() => {
-                        match res {
-                            Ok(s) => {
-                                tracing::trace!("recv -- {:?}", s.state);
-                                let s_new = StateEvent {
-                                    state: State {
-                                        value: arc_f.as_ref()(s.state.value),
-                                        timestamp: s.state.timestamp,
-                                    },
-                                    is_touch: s.is_touch,
-                                    close_handle: s.close_handle,
-                                };
-                                if tx_c.send(s_new).is_err() {
-                                    break;
-                                }
-                            },
-                            Err(e) => {
-                                match e {
-                                    RecvError::Closed => break,
-                                    RecvError::Lagged(n) => {
-                                        tracing::warn!("Lagged, skipped {n} messages.")
-                                    },
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-        });
-        let get_ini_s = self.get_ini.clone();
-        let get_ini_t: GetIni<T> = Arc::pin(move || {
-            let get_ini_sc = get_ini_s.clone();
-            let arc_f_cc = arc_f_c.clone();
-            Box::pin(async move {
-                let s = get_ini_sc.as_ref()().await;
-                arc_f_cc.as_ref()(s)
-            })
-        });
-        Reader {
-            inner: Inner {
-                capacity: self.inner.capacity,
-                sender: tx,
-                pass_checks: self.inner.pass_checks.clone(),
-            },
-            cache_r: Default::default(),
-            get_ini: get_ini_t,
-        }
+        self.derive_by_async(move |s| std::future::ready(f(s)))
     }
 
     /// Convert data type of state reader, with an async closure.
@@ -203,32 +158,24 @@ where
         let arc_f_c = arc_f.clone();
         tokio::spawn(async move {
             loop {
-                select! {
-                    res = rx_o.recv() => {
-                        match res {
-                            Ok(s) => {
-                                tracing::trace!("recv -- {:?}", s.state);
-                                let s_new = StateEvent {
-                                    state: State {
-                                        value: arc_f.as_ref()(s.state.value).await,
-                                        timestamp: s.state.timestamp,
-                                    },
-                                    is_touch: s.is_touch,
-                                    close_handle: s.close_handle,
-                                };
-                                if tx_c.send(s_new).is_err() {
-                                    break;
-                                }
+                match rx_o.recv().await {
+                    Ok(s) => {
+                        tracing::trace!("recv -- {:?}", s.state);
+                        let s_new = StateEvent {
+                            state: State {
+                                value: arc_f.as_ref()(s.state.value).await,
+                                timestamp: s.state.timestamp,
                             },
-                            Err(e) => {
-                                match e {
-                                    RecvError::Closed => break,
-                                    RecvError::Lagged(n) => {
-                                        tracing::warn!("Lagged | skipped {n} messages.")
-                                    },
-                                }
-                            },
+                            is_touch: s.is_touch,
+                            close_handle: s.close_handle,
+                        };
+                        if tx_c.send(s_new).is_err() {
+                            break;
                         }
+                    }
+                    Err(RecvError::Closed) => break,
+                    Err(RecvError::Lagged(n)) => {
+                        tracing::warn!("Lagged, skipped {n} messages.")
                     }
                 }
             }
@@ -242,15 +189,12 @@ where
                 arc_f_cc.as_ref()(s).await
             })
         });
-        Reader {
-            inner: Inner {
-                capacity: self.inner.capacity,
-                sender: tx,
-                pass_checks: self.inner.pass_checks.clone(),
-            },
-            cache_r: Default::default(),
-            get_ini: get_ini_t,
-        }
+        Reader::from_parts(
+            self.inner.capacity,
+            tx,
+            self.inner.pass_checks.clone(),
+            get_ini_t,
+        )
     }
 }
 
@@ -266,18 +210,9 @@ where
         stream_map.insert(i, BroadcastStream::new(item.inner.sender.subscribe()));
     }
     tokio::spawn(async move {
-        loop {
-            select! {
-                res = stream_map.next() => {
-                    match res {
-                        Some((_, Ok(s))) => {
-                            if tx_c.send(s).is_err() {
-                                break;
-                            }
-                        },
-                        _ => break,
-                    }
-                }
+        while let Some((_, Ok(s))) = stream_map.next().await {
+            if tx_c.send(s).is_err() {
+                break;
             }
         }
     });
@@ -289,15 +224,12 @@ where
             .map(|v| v.clone())
             .collect::<Vec<_>>()
     }));
-    Reader {
-        inner: Inner {
-            capacity,
-            sender: tx,
-            pass_checks: Arc::new(pass_checks),
-        },
-        cache_r: Default::default(),
-        get_ini: Arc::pin(|| Box::pin(async move { T::default() })),
-    }
+    Reader::from_parts(
+        capacity,
+        tx,
+        Arc::new(pass_checks),
+        Arc::pin(|| Box::pin(async move { T::default() })),
+    )
 }
 
 influx_reader!(2);
