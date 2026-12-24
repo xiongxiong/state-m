@@ -27,12 +27,31 @@ type Hidden = bool;
 type Label = String;
 /// State change stream of a single handle.
 type Fanout<S> = BroadcastStream<(State<S>, State<S>)>;
-/// Handles of one tag type plus their merged event stream.
-type GroupHandles<T> = (
-    Vec<T>,
-    Vec<ArcHandle<T>>,
-    StreamMap<T, Fanout<<T as KvAssoc>::Value>>,
-);
+/// Tags of one tag type plus their handles.
+type GroupItems<T> = (Vec<T>, Vec<ArcHandle<T>>);
+
+/// Build a merged event stream from a group's handles.
+fn group_streams<T>(tags: &[T], handles: &[ArcHandle<T>]) -> StreamMap<T, Fanout<T::Value>>
+where
+    T: 'static
+        + Clone
+        + Debug
+        + Eq
+        + std::hash::Hash
+        + IsHidden
+        + IsRecord
+        + KvAssoc
+        + Send
+        + Sync
+        + Unpin,
+    T::Value: AsState,
+{
+    let mut stream_map: StreamMap<T, Fanout<T::Value>> = StreamMap::new();
+    for (t, h) in tags.iter().zip(handles.iter()) {
+        stream_map.insert((*t).clone(), BroadcastStream::new(h.fanout().0));
+    }
+    stream_map
+}
 
 /// StateMachine: data structure to store handles.
 /// * `K` - the `Tag` type to distinguish different handles.
@@ -437,9 +456,9 @@ where
         Ok(cancel_token)
     }
 
-    /// Collect all handles of tag type `T` together with a merged stream of
-    /// their state events. Shared by the group-oriented operations.
-    fn group_handles<T>(&self) -> Result<GroupHandles<T>, TagGroupUsageError<K>>
+    /// Collect all tags of type `T` together with their handles.
+    /// Shared by the group-oriented operations.
+    fn group_items<T>(&self) -> Result<GroupItems<T>, TagGroupUsageError<K>>
     where
         K: KeyIsTag<T>,
         T: 'static
@@ -476,11 +495,7 @@ where
             .iter()
             .map(|t| self.get_handle(t.clone()).unwrap())
             .collect();
-        let mut stream_map: StreamMap<T, Fanout<T::Value>> = StreamMap::new();
-        for (t, h) in tags.iter().zip(handles.iter()) {
-            stream_map.insert((*t).clone(), BroadcastStream::new(h.fanout().0));
-        }
-        Ok((tags, handles, stream_map))
+        Ok((tags, handles))
     }
 
     /// Watch a group of tags, and responds to their state events, all of these tags should have the same associated value type.
@@ -513,7 +528,8 @@ where
             ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
             + Send,
     {
-        let (tags, handles, mut stream_map) = self.group_handles::<T>()?;
+        let (tags, handles) = self.group_items::<T>()?;
+        let mut stream_map = group_streams(&tags, &handles);
         let get_all_states = move || {
             let states = tags
                 .iter()
@@ -556,6 +572,9 @@ where
     }
 
     /// Influx a group of tags to get a single reader.
+    ///
+    /// The bridge task starts when the returned reader is first consumed.
+    /// Events emitted before that are not replayed.
     pub async fn influx_group<T>(
         &self,
         capacity: usize,
@@ -580,32 +599,56 @@ where
             + Unpin,
         T::Value: AsState,
     {
-        let (_, _, mut stream_map) = self.group_handles::<T>()?;
+        let (tags, handles) = self.group_items::<T>()?;
+        let upstreams = handles.iter().map(|h| h.lifeline()).collect();
+        let weaks = handles.iter().map(|h| h.downgrade()).collect::<Vec<_>>();
         let id = self.id();
         let (tx, _) = tokio::sync::broadcast::channel(capacity);
         let tx_c = tx.clone();
-        tokio::spawn(async move {
-            tracing::info!("{id} | merge_group -- start");
-            while let Some((_, Ok((s_new, _)))) = stream_map.next().await {
-                let event = StateEvent {
-                    state: s_new,
-                    is_touch: false,
-                    close_handle: None,
-                };
-                if tx_c.send(event).is_err() {
-                    break;
-                }
-            }
-            tracing::info!("{id} | merge_group -- close");
-        });
-        Ok(Reader::new(
+        let mut reader = Reader::new(
             capacity,
             tx,
             Arc::pin(|| Box::pin(async move { Default::default() })),
-        ))
+        );
+        reader.set_upstreams_all(upstreams);
+        reader.defer_start(move |liveness| {
+            if liveness.is_closed() {
+                return;
+            }
+            let mut handles = Vec::with_capacity(weaks.len());
+            for weak in &weaks {
+                match ArcHandle::upgrade(weak) {
+                    Some(h) => handles.push(h),
+                    None => {
+                        liveness.close();
+                        return;
+                    }
+                }
+            }
+            let mut stream_map = group_streams(&tags, &handles);
+            tokio::spawn(async move {
+                tracing::info!("{id} | influx_group -- start");
+                while let Some((_, Ok((s_new, _)))) = stream_map.next().await {
+                    let event = StateEvent {
+                        state: s_new,
+                        is_touch: false,
+                        close_handle: None,
+                    };
+                    if tx_c.send(event).is_err() {
+                        break;
+                    }
+                }
+                liveness.close();
+                tracing::info!("{id} | influx_group -- close");
+            });
+        });
+        Ok(reader)
     }
 
     /// Merge readers of a group of tags into a single reader, all of these tags should have the same associated value type.
+    ///
+    /// The bridge task starts when the returned reader is first consumed.
+    /// Events emitted before that are not replayed.
     pub async fn merge_group<T, S, F>(
         &self,
         capacity: usize,
@@ -632,40 +675,62 @@ where
         S: AsState,
         F: 'static + Fn(Vec<(T, T::Value)>) -> S + Send,
     {
-        let (tags, handles, mut stream_map) = self.group_handles::<T>()?;
-        let get_all_states = move || {
-            tags.iter()
-                .zip(handles.iter())
-                .map(|(t, h)| ((*t).clone(), h.value()))
-                .collect::<Vec<_>>()
-        };
+        let (tags, handles) = self.group_items::<T>()?;
+        let upstreams = handles.iter().map(|h| h.lifeline()).collect();
+        let weaks = handles.iter().map(|h| h.downgrade()).collect::<Vec<_>>();
+        let caches: Vec<_> = handles.iter().map(|h| h.cache_r()).collect();
         let id = self.id();
         let (tx, _) = tokio::sync::broadcast::channel(capacity);
         let tx_c = tx.clone();
-        tokio::spawn(async move {
-            tracing::info!("{id} | merge_group -- start");
-            while let Some((_, Ok(_))) = stream_map.next().await {
-                let states = get_all_states();
-                let value = func(states);
-                let event = StateEvent {
-                    state: State {
-                        value,
-                        timestamp: chrono::Utc::now(),
-                    },
-                    is_touch: false,
-                    close_handle: None,
-                };
-                if tx_c.send(event).is_err() {
-                    break;
-                }
-            }
-            tracing::info!("{id} | merge_group -- close");
-        });
-        Ok(Reader::new(
+        let mut reader = Reader::new(
             capacity,
             tx,
             Arc::pin(|| Box::pin(async move { Default::default() })),
-        ))
+        );
+        reader.set_upstreams_all(upstreams);
+        reader.defer_start(move |liveness| {
+            if liveness.is_closed() {
+                return;
+            }
+            let mut handles = Vec::with_capacity(weaks.len());
+            for weak in &weaks {
+                match ArcHandle::upgrade(weak) {
+                    Some(h) => handles.push(h),
+                    None => {
+                        liveness.close();
+                        return;
+                    }
+                }
+            }
+            let mut stream_map = group_streams(&tags, &handles);
+            let get_all_states = move || {
+                tags.iter()
+                    .zip(caches.iter())
+                    .map(|(t, c)| ((*t).clone(), c.read().unwrap().value.clone()))
+                    .collect::<Vec<_>>()
+            };
+            tokio::spawn(async move {
+                tracing::info!("{id} | merge_group -- start");
+                while let Some((_, Ok(_))) = stream_map.next().await {
+                    let states = get_all_states();
+                    let value = func(states);
+                    let event = StateEvent {
+                        state: State {
+                            value,
+                            timestamp: chrono::Utc::now(),
+                        },
+                        is_touch: false,
+                        close_handle: None,
+                    };
+                    if tx_c.send(event).is_err() {
+                        break;
+                    }
+                }
+                liveness.close();
+                tracing::info!("{id} | merge_group -- close");
+            });
+        });
+        Ok(reader)
     }
 
     watch_sm!(2);
@@ -1107,6 +1172,8 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     }
 
     /// Influx a group of tags to get a single reader.
+    ///
+    /// The bridge task starts when the returned reader is first consumed.
     /// * `capacity` - the capacity of new state channel.
     async fn influx_group<T>(
         &self,
@@ -1136,6 +1203,8 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     }
 
     /// Merge states of tags in the dimension of tag type.
+    ///
+    /// The bridge task starts when the returned reader is first consumed.
     /// * `capacity` - the capacity of new state channel.
     /// * `func` - how to merge states of tags of the same tag type.
     async fn merge_group<T, S, F>(

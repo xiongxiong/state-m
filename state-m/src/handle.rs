@@ -1,6 +1,7 @@
 use crate::{
     AsState, IsHidden, IsRecord, KvAssoc,
     barrier::AsPassCheck,
+    inner::Liveness,
     reader::Reader,
     source::Source,
     state::{State, StateEvent},
@@ -10,7 +11,7 @@ use downcast_rs::{Downcast, impl_downcast};
 use std::{
     fmt::Debug,
     ops::Deref,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, OnceLock, RwLock, Weak},
 };
 use thiserror::Error;
 use tokio::sync::{
@@ -55,6 +56,22 @@ where
     }
 }
 
+impl<T> ArcHandle<T>
+where
+    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
+    T::Value: AsState,
+{
+    /// Weak handle used by deferred bridges, so they do not keep a dropped
+    /// source alive past the end of its state machine.
+    pub(crate) fn downgrade(&self) -> Weak<Handle<T>> {
+        Arc::downgrade(&self.0)
+    }
+
+    pub(crate) fn upgrade(weak: &Weak<Handle<T>>) -> Option<Self> {
+        weak.upgrade().map(Self)
+    }
+}
+
 impl<T> AsHandle for ArcHandle<T>
 where
     T: 'static + Clone + Debug + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -89,6 +106,9 @@ where
     inner: HandleI<T::Value>,
     cancel_token: CancellationToken,
     fanout_tx: OnceLock<Sender<(State<T::Value>, State<T::Value>)>>,
+    /// Closed when this handle is dropped; used as an upstream signal by
+    /// bridges that consume this handle.
+    lifeline: Arc<Liveness>,
 }
 
 impl<T> Drop for Handle<T>
@@ -98,6 +118,13 @@ where
 {
     fn drop(&mut self) {
         self.cancel_token.cancel();
+        self.lifeline.close();
+        // A source handle is the only producer for its channel; readers hold
+        // sender clones, so the channel itself never closes. Mark it closed so
+        // `Reader::is_closed` can report it.
+        if let HandleI::Source(ref source) = self.inner {
+            source.inner.close();
+        }
     }
 }
 
@@ -109,7 +136,7 @@ where
     fn recver(&self) -> Receiver<StateEvent<T::Value>> {
         match self.inner {
             HandleI::Source(ref source) => source.sender.subscribe(),
-            HandleI::Reader(ref reader) => reader.sender.subscribe(),
+            HandleI::Reader(ref reader) => reader.subscribe(),
         }
     }
 
@@ -244,6 +271,7 @@ where
             inner: HandleI::Source(source),
             cancel_token: Default::default(),
             fanout_tx: OnceLock::new(),
+            lifeline: Liveness::new(Vec::new()),
         }
     }
 
@@ -254,7 +282,13 @@ where
             inner: HandleI::Reader(reader),
             cancel_token: Default::default(),
             fanout_tx: OnceLock::new(),
+            lifeline: Liveness::new(Vec::new()),
         }
+    }
+
+    /// Liveness of this handle itself; closed when the handle is dropped.
+    pub(crate) fn lifeline(&self) -> Arc<Liveness> {
+        self.lifeline.clone()
     }
 
     pub fn reader(&self) -> Reader<T::Value> {
@@ -373,6 +407,9 @@ where
             .set(fanout_tx.clone())
             .expect("The 'init' method can only be called once.");
         let cache_r = self.cache_r();
+        // Subscribe (and start a lazy reader) before reading the initial value
+        // so events produced from now on are queued instead of lost.
+        let mut recver = self.recver();
         match self.inner {
             HandleI::Reader(ref reader) => {
                 *cache_r.write().unwrap() = State::new(reader.get_ini.as_ref()().await);
@@ -383,7 +420,6 @@ where
         let tag = self.tag.clone();
         let cancel_token = self.cancel_token.clone();
         let pass_checks = self.pass_checks();
-        let mut recver = self.recver();
         let is_source = self.is_source();
         tokio::spawn(async move {
             tracing::info!("{sm_id} | {tag:?} | init -- start");

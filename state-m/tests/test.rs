@@ -252,6 +252,474 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_derive_starts_on_add() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        let unit_b = Unit::<TagS, TagS>::new("B");
+
+        let mapped = Arc::new(AtomicUsize::new(0));
+        let mapped_c = mapped.clone();
+        let reader = unit_a.reader(TagInner(0))?.derive_by(move |s: String| {
+            mapped_c.fetch_add(1, Ordering::SeqCst);
+            s.len()
+        });
+
+        // Nothing consumes the derived reader yet, so its bridge must stay
+        // idle and the event must not be mapped.
+        unit_a.wait_alter(TagInner(0), "hello".into()).await?;
+        assert_eq!(0, mapped.load(Ordering::SeqCst));
+
+        unit_b
+            .add_reader(TagOuterEx2(OuterEx2::default()), reader)
+            .await?;
+        // The initial value is computed lazily from the latest upstream state.
+        assert_eq!(5, unit_b.value(TagOuterEx2(OuterEx2::default()))?);
+        assert_eq!(1, mapped.load(Ordering::SeqCst));
+
+        unit_a.wait_alter(TagInner(0), "world!".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(6, unit_b.value(TagOuterEx2(OuterEx2::default()))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_derive_chain_starts_from_leaf() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        let unit_b = Unit::<TagS, TagS>::new("B");
+
+        // The intermediate reader is never added to a state machine; adding
+        // the leaf must start the whole upstream chain.
+        let reader = unit_a
+            .reader(TagInner(0))?
+            .derive_by_async(|s: String| async move { s.len() })
+            .derive_by(|v: usize| v + 1);
+
+        unit_b
+            .add_reader(TagOuterEx2(OuterEx2::default()), reader)
+            .await?;
+        assert_eq!(1, unit_b.value(TagOuterEx2(OuterEx2::default()))?);
+
+        unit_a.wait_alter(TagInner(0), "hello".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(6, unit_b.value(TagOuterEx2(OuterEx2::default()))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_derive_clone_single_bridge() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        let reader = unit_a.reader(TagInner(0))?.derive_by(|s: String| s.len());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_c = Unit::<TagS, TagS>::new("C");
+        unit_b
+            .add_reader(TagOuterEx2(OuterEx2::default()), reader.clone())
+            .await?;
+        unit_c
+            .add_reader(TagOuterEx2(OuterEx2::default()), reader)
+            .await?;
+
+        let count_b = Arc::new(AtomicUsize::new(0));
+        let count_c = Arc::new(AtomicUsize::new(0));
+        let count_b_c = count_b.clone();
+        unit_b
+            .watch(TagOuterEx2(OuterEx2::default()), move |_| {
+                let count = count_b_c.clone();
+                Box::pin(async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await?;
+        let count_c_c = count_c.clone();
+        unit_c
+            .watch(TagOuterEx2(OuterEx2::default()), move |_| {
+                let count = count_c_c.clone();
+                Box::pin(async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await?;
+
+        // Touch events are not deduplicated, so a second bridge would make
+        // every watcher observe the event twice.
+        unit_a.wait_touch(TagInner(0)).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(1, count_b.load(Ordering::SeqCst));
+        assert_eq!(1, count_c.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reader_closed_after_source_delete() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        let reader = unit_a.reader(TagInner(0))?;
+        let derived = reader.clone().derive_by(|s: String| s.len());
+        assert!(!reader.is_closed());
+        assert!(!derived.is_closed());
+
+        unit_a.del_handle(&TagInner(0))?;
+        assert!(reader.is_closed());
+        assert!(derived.is_closed(), "closure must propagate through derive");
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        let res = unit_b
+            .add_reader(TagOuterEx2(OuterEx2::default()), derived)
+            .await;
+        assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_derived_reader_closed_when_bridge_exits() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        let reader = unit_a.reader(TagInner(0))?.derive_by(|s: String| s.len());
+        let probe = reader.clone();
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        unit_b
+            .add_reader(TagOuterEx2(OuterEx2::default()), reader)
+            .await?;
+        assert!(!probe.is_closed());
+
+        unit_b.del_handle(&TagOuterEx2(OuterEx2::default()))?;
+        // Let the dropped handle release its receiver, then emit an event: the
+        // bridge finds no receiver, exits and marks itself closed.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        unit_a.wait_alter(TagInner(0), "hello".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(probe.is_closed());
+
+        let unit_c = Unit::<TagS, TagS>::new("C");
+        let res = unit_c
+            .add_reader(TagOuterEx2(OuterEx2::default()), probe)
+            .await;
+        assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_reader_starts_lazily_and_closes() -> Result<()> {
+        init_tracing();
+        let unit = Unit::<TagS, TagS>::new("A");
+        unit.add_source(TagInner(0), 10, None).await?;
+        unit.add_source(TagInner(1), 10, None).await?;
+        let merged = unit
+            .merge_reader_2(TagInner(0), TagInner(1), 10, |a, b| {
+                format!("[{a}] + [{b}]")
+            })
+            .await?;
+        let probe = merged.clone();
+
+        // No consumer: the bridge must not start, so an event neither kills it
+        // nor marks it closed.
+        unit.wait_alter(TagInner(0), "pre".into()).await?;
+        assert!(!probe.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        unit_b.add_reader(TagOuter(0, 0), merged).await?;
+        unit.wait_alter(TagInner(0), "hello".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!("[hello] + []", unit_b.value(TagOuter(0, 0))?);
+
+        // Once every consumer is gone the bridge exits and reports closed.
+        unit_b.del_handle(&TagOuter(0, 0))?;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        unit.wait_alter(TagInner(0), "bye".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(probe.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_reader_closed_when_upstream_sm_dropped() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        unit_a.add_source(TagInner(1), 10, None).await?;
+        let merged = unit_a
+            .merge_reader_2(TagInner(0), TagInner(1), 10, |a, b| format!("{a}{b}"))
+            .await?;
+        let probe = merged.clone();
+        assert!(!probe.is_closed());
+
+        drop(unit_a);
+        assert!(probe.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        let res = unit_b.add_reader(TagOuter(0, 0), merged).await;
+        assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_split_reader_closed_when_upstream_sm_dropped() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        let (reader_new, reader_len) = unit_a
+            .split_reader_2(TagInner(0), |v: String| (format!("NEW_{v}"), v.len()))
+            .await?;
+        let probe = reader_new.clone();
+        assert!(!probe.is_closed());
+
+        drop(unit_a);
+        assert!(probe.is_closed());
+        assert!(reader_len.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        let res = unit_b.add_reader(TagOuter(0, 0), reader_new).await;
+        assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_group_closed_when_upstream_sm_dropped() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        unit_a.add_source(TagOuter(0, 0), 10, None).await?;
+        let group = unit_a
+            .merge_group::<TagInner, _, _>(10, |states: Vec<(TagInner, String)>| {
+                states[0].1.clone()
+            })
+            .await?;
+        let grouped = unit_a
+            .merge_group_2::<TagInner, TagOuter, String, _>(
+                10,
+                |a: Vec<(TagInner, String)>, b: Vec<(TagOuter, String)>| {
+                    format!("{}:{}", a[0].1, b[0].1)
+                },
+            )
+            .await?;
+        let probe_group = group.clone();
+        let probe_grouped = grouped.clone();
+        assert!(!probe_group.is_closed());
+        assert!(!probe_grouped.is_closed());
+
+        drop(unit_a);
+        assert!(probe_group.is_closed());
+        assert!(probe_grouped.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        let res = unit_b.add_reader(TagOuter(0, 1), group).await;
+        assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_influx_closed_when_upstream_sm_dropped() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        unit_a.add_source(TagInner(1), 10, None).await?;
+        let reader_0 = unit_a.reader(TagInner(0))?;
+        let reader_1 = unit_a.reader(TagInner(1))?;
+        let merged = influx_reader_2(reader_0.clone(), reader_1.clone(), 10);
+        let grouped = influx_group(vec![reader_0, reader_1], 10);
+        let probe_merged = merged.clone();
+        let probe_grouped = grouped.clone();
+        assert!(!probe_merged.is_closed());
+        assert!(!probe_grouped.is_closed());
+
+        drop(unit_a);
+        assert!(probe_merged.is_closed());
+        assert!(probe_grouped.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        let res = unit_b.add_reader(TagOuter(0, 0), merged).await;
+        assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_group_starts_lazily() -> Result<()> {
+        init_tracing();
+        let unit = Unit::<TagS, TagS>::new("A");
+        unit.add_source(TagInner(0), 10, None).await?;
+        unit.add_source(TagInner(1), 10, None).await?;
+        let merged = unit
+            .merge_group::<TagInner, _, _>(10, |states: Vec<(TagInner, String)>| {
+                states
+                    .iter()
+                    .map(|(_, v)| v.clone())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            })
+            .await?;
+        let probe = merged.clone();
+
+        unit.wait_alter(TagInner(0), "hello".into()).await?;
+        assert!(!probe.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        unit_b.add_reader(TagOuter(0, 0), merged).await?;
+        assert_eq!("", unit_b.value(TagOuter(0, 0))?);
+        unit.wait_alter(TagInner(1), "world".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!("hello+world", unit_b.value(TagOuter(0, 0))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_group_sm_starts_lazily() -> Result<()> {
+        init_tracing();
+        let unit = Unit::<TagS, TagS>::new("A");
+        unit.add_source(TagInner(0), 10, None).await?;
+        unit.add_source(TagOuter(0, 0), 10, None).await?;
+        let merged = unit
+            .merge_group_2::<TagInner, TagOuter, String, _>(
+                10,
+                |a: Vec<(TagInner, String)>, b: Vec<(TagOuter, String)>| {
+                    format!("{}:{}", a[0].1, b[0].1)
+                },
+            )
+            .await?;
+        let probe = merged.clone();
+
+        unit.wait_alter(TagInner(0), "hello".into()).await?;
+        assert!(!probe.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        unit_b.add_reader(TagOuter(0, 1), merged).await?;
+        unit.wait_alter(TagInner(0), "world".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!("world:", unit_b.value(TagOuter(0, 1))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_influx_group_sm_starts_lazily() -> Result<()> {
+        init_tracing();
+        let unit = Unit::<TagS, TagS>::new("A");
+        unit.add_source(TagInner(0), 10, None).await?;
+        let merged = unit.influx_group::<TagInner>(10).await?;
+        let probe = merged.clone();
+
+        unit.wait_alter(TagInner(0), "hello".into()).await?;
+        assert!(!probe.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        unit_b.add_reader(TagOuter(0, 0), merged).await?;
+        unit.wait_alter(TagInner(0), "world".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!("world", unit_b.value(TagOuter(0, 0))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_influx_reader_starts_lazily() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        unit_a.add_source(TagInner(1), 10, None).await?;
+        let mapped = Arc::new(AtomicUsize::new(0));
+        let mapped_c = mapped.clone();
+        let reader_0 = unit_a.reader(TagInner(0))?.derive_by(move |s: String| {
+            mapped_c.fetch_add(1, Ordering::SeqCst);
+            format!("from_0 | {s}")
+        });
+        let reader_1 = unit_a
+            .reader(TagInner(1))?
+            .derive_by(|s: String| format!("from_1 | {s}"));
+        let merged = influx_reader_2(reader_0, reader_1, 10);
+
+        unit_a.wait_alter(TagInner(0), "hello".into()).await?;
+        assert_eq!(0, mapped.load(Ordering::SeqCst));
+        assert!(!merged.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        unit_b.add_reader(TagOuter(0, 0), merged).await?;
+        assert_eq!("", unit_b.value(TagOuter(0, 0))?);
+        unit_a.wait_alter(TagInner(0), "world".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!("from_0 | world", unit_b.value(TagOuter(0, 0))?);
+        assert_eq!(1, mapped.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_influx_group_starts_lazily() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        unit_a.add_source(TagInner(1), 10, None).await?;
+        let mapped = Arc::new(AtomicUsize::new(0));
+        let mapped_c = mapped.clone();
+        let reader_0 = unit_a.reader(TagInner(0))?.derive_by(move |s: String| {
+            mapped_c.fetch_add(1, Ordering::SeqCst);
+            format!("from_0 | {s}")
+        });
+        let reader_1 = unit_a
+            .reader(TagInner(1))?
+            .derive_by(|s: String| format!("from_1 | {s}"));
+        let merged = influx_group(vec![reader_0, reader_1], 10);
+
+        unit_a.wait_alter(TagInner(0), "hello".into()).await?;
+        assert_eq!(0, mapped.load(Ordering::SeqCst));
+        assert!(!merged.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        unit_b.add_reader(TagOuter(0, 0), merged).await?;
+        unit_a.wait_alter(TagInner(0), "world".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!("from_0 | world", unit_b.value(TagOuter(0, 0))?);
+        assert_eq!(1, mapped.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_split_reader_starts_lazily() -> Result<()> {
+        init_tracing();
+        let unit_a = Unit::<TagS, TagS>::new("A");
+        unit_a.add_source(TagInner(0), 10, None).await?;
+        let (reader_new, reader_len) = unit_a
+            .split_reader_2(TagInner(0), |v: String| (format!("NEW_{v}"), v.len()))
+            .await?;
+        let probe = reader_new.clone();
+
+        unit_a.wait_alter(TagInner(0), "hello".into()).await?;
+        assert!(!probe.is_closed());
+        assert!(!reader_len.is_closed());
+
+        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_c = Unit::<TagS, TagS>::new("C");
+        unit_b.add_reader(TagOuter(0, 0), reader_new).await?;
+        unit_c
+            .add_reader(TagOuterEx2(OuterEx2::default()), reader_len)
+            .await?;
+        assert_eq!("", unit_b.value(TagOuter(0, 0))?);
+        assert_eq!(0, unit_c.value(TagOuterEx2(OuterEx2::default()))?);
+
+        unit_a.wait_alter(TagInner(0), "world".into()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!("NEW_world", unit_b.value(TagOuter(0, 0))?);
+        assert_eq!(5, unit_c.value(TagOuterEx2(OuterEx2::default()))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_default_reader_is_closed() -> Result<()> {
+        let reader = Reader::<usize>::default();
+        assert!(reader.is_closed());
+        let unit = Unit::<TagS, TagS>::new("B");
+        let res = unit
+            .add_reader(TagOuterEx2(OuterEx2::default()), reader)
+            .await;
+        assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_delete() -> Result<()> {
         init_tracing();
         let unit_a = Unit::<TagS, TagS>::new("A");

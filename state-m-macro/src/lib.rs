@@ -831,12 +831,42 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
         quote! {,},
     )
     .collect();
-    let decl_vars: Vec<_> = (0..n)
+    let input_vars: Vec<_> = (0..n)
         .map(|i| {
-            let rx_name = format_ident!("rx_{}", i);
+            let input_name = format_ident!("input_{}", i);
             let reader_name = format_ident!("reader_{}", i);
             quote! {
-                let mut #rx_name = #reader_name.sender.subscribe();
+                let #input_name = #reader_name.producer();
+            }
+        })
+        .collect();
+    let upstreams: Vec<_> = itertools::intersperse(
+        (0..n).map(|i| {
+            let reader_name = format_ident!("reader_{}", i);
+            quote! { #reader_name.liveness() }
+        }),
+        quote! {,},
+    )
+    .collect();
+    let input_subs: Vec<_> = (0..n)
+        .map(|i| {
+            let rx_name = format_ident!("rx_{}", i);
+            let sender_name = format_ident!("sender_{}", i);
+            let input_name = format_ident!("input_{}", i);
+            quote! {
+                let Some(#sender_name) = #input_name.0.upgrade() else {
+                    liveness.close();
+                    return;
+                };
+                let mut #rx_name = #sender_name.subscribe();
+            }
+        })
+        .collect();
+    let input_starts: Vec<_> = (0..n)
+        .map(|i| {
+            let input_name = format_ident!("input_{}", i);
+            quote! {
+                #input_name.1.start();
             }
         })
         .collect();
@@ -881,6 +911,9 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
         .collect();
     quote! {
         /// Influx of several readers.
+        ///
+        /// The bridge task starts when the returned reader is first consumed.
+        /// Events emitted before that are not replayed.
         pub fn #method_name<T>(
             #(#readers)*, capacity: usize,
         ) -> Reader<T>
@@ -889,23 +922,35 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
         {
             let (tx, _) = channel(capacity);
             let tx_c = tx.clone();
-            #(#decl_vars)*
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        #(#sel_branches)*
-                    }
-                }
-            });
+            #(#input_vars)*
             let pass_checks: Vec<_> = itertools::concat(vec![
                 #(#pc_params)*
             ]);
-            Reader::from_parts(
+            let upstreams: Vec<_> = vec![#(#upstreams)*];
+            let mut reader = Reader::from_parts(
                 capacity,
                 tx,
                 Arc::new(pass_checks),
                 Arc::pin(|| Box::pin(async move { T::default() })),
-            )
+            );
+            reader.set_upstreams_all(upstreams);
+            reader.defer_start(move |liveness| {
+                if liveness.is_closed() {
+                    return;
+                }
+                // Subscribe to every input before any of them is started.
+                #(#input_subs)*
+                #(#input_starts)*
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            #(#sel_branches)*
+                        }
+                    }
+                    liveness.close();
+                });
+            });
+            reader
         }
     }
     .into()
@@ -1271,15 +1316,37 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
         quote! {,},
     )
     .collect();
-    let decl_vars: Vec<_> = (0..n)
+    let handle_vars: Vec<_> = (0..n)
         .map(|i| {
             let tag_name = format_ident!("tag_{}", i);
             let handle_name = format_ident!("handle_{}", i);
+            let weak_name = format_ident!("weak_{}", i);
+            quote! {
+                let #handle_name = self.get_handle(#tag_name.clone())?;
+                let #weak_name = #handle_name.downgrade();
+            }
+        })
+        .collect();
+    let upstreams: Vec<_> = itertools::intersperse(
+        (0..n).map(|i| {
+            let handle_name = format_ident!("handle_{}", i);
+            quote! { #handle_name.lifeline() }
+        }),
+        quote! {,},
+    )
+    .collect();
+    let fanout_vars: Vec<_> = (0..n)
+        .map(|i| {
+            let handle_name = format_ident!("handle_{}", i);
+            let weak_name = format_ident!("weak_{}", i);
             let rx_name = format_ident!("rx_{}", i);
             let token_name = format_ident!("token_{}", i);
             quote! {
-                    let #handle_name = self.get_handle(#tag_name.clone())?;
-                    let (mut #rx_name, #token_name) = #handle_name.fanout();
+                let Some(#handle_name) = ArcHandle::upgrade(&#weak_name) else {
+                    liveness.close();
+                    return;
+                };
+                let (mut #rx_name, #token_name) = #handle_name.fanout();
             }
         })
         .collect();
@@ -1353,6 +1420,9 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
         })
         .collect();
     quote! {
+        /// Merge multiple state readers into one.
+        ///
+        /// The bridge task starts when the returned reader is first consumed.
         pub async fn #method_name<#(#tag_typs)*, S, F>(&self, #(#tag_params)*, capacity: usize, func: F) -> Result<Reader<S>, TagUsageError<K>>
         where
             #(#tag_typ_cons)*
@@ -1364,20 +1434,30 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
                 return Err(TagUsageError::DuplicatedTags);
             }
             let id = self.0.clone();
-            #(#decl_vars)*
+            #(#handle_vars)*
             #chan_decl
-            tokio::spawn(async move {
-                tracing::info!("{id} | merge_reader_{} | {tags:?} -- start", #n);
-                loop {
-                    tokio::select! {
-                        biased;
-                        #(#sel_tokens)*
-                        #(#sel_recvs)*
-                    }
+            let upstreams: Vec<_> = vec![#(#upstreams)*];
+            let mut reader = Reader::new(capacity, tx, Arc::pin(|| Box::pin(async move { Default::default() })));
+            reader.set_upstreams(upstreams);
+            reader.defer_start(move |liveness| {
+                if liveness.is_closed() {
+                    return;
                 }
-                tracing::info!("{id} | merge_reader_{} | {tags:?} -- close", #n);
+                #(#fanout_vars)*
+                tokio::spawn(async move {
+                    tracing::info!("{id} | merge_reader_{} | {tags:?} -- start", #n);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            #(#sel_tokens)*
+                            #(#sel_recvs)*
+                        }
+                    }
+                    liveness.close();
+                    tracing::info!("{id} | merge_reader_{} | {tags:?} -- close", #n);
+                });
             });
-            Ok(Reader::new(capacity, tx, Arc::pin(|| Box::pin(async move { Default::default() }))))
+            Ok(reader)
         }
     }.into()
 }
@@ -1428,6 +1508,8 @@ pub fn merge_reader_decl(input: TokenStream) -> TokenStream {
         .collect();
     quote! {
         /// Merge multiple state readers into one.
+        ///
+        /// The bridge task starts when the returned reader is first consumed.
         fn #method_name<#(#tag_typs)*, S, F>(&self, #(#tag_params)*, capacity: usize, func: F) -> Pin<Box<dyn Future<Output = Result<Reader<S>, TagUsageError<Self::K>>> + Send>>
         where
             #(#tag_typ_cons)*
@@ -1575,17 +1657,33 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
             }
         })
         .collect();
-    let res_readers: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
+    let reader_names: Vec<_> = (0..n).map(|i| format_ident!("reader_{}", i)).collect();
+    let first_reader = &reader_names[0];
+    let res_reader_inits: Vec<_> = (0..n)
+        .map(|i| {
+            let reader_name = &reader_names[i];
             let tx_name = format_ident!("tx_{}", i);
             quote! {
-                Reader::new(capacity, #tx_name, Arc::pin(|| Box::pin(async move { Default::default() })))
+                let mut #reader_name = Reader::new(capacity, #tx_name, Arc::pin(|| Box::pin(async move { Default::default() })));
             }
-        }),
-        quote! {,},
-    )
-    .collect();
+        })
+        .collect::<Vec<_>>();
+    let adopt_readers: Vec<_> = (1..n)
+        .map(|i| {
+            let reader_name = &reader_names[i];
+            quote! {
+                #reader_name.adopt_pipeline(start_handle.clone(), liveness.clone());
+            }
+        })
+        .collect::<Vec<_>>();
+    let res_readers: Vec<_> =
+        itertools::intersperse(reader_names.iter().map(|name| quote! { #name }), quote! {,})
+            .collect();
     quote!{
+        /// Split a state reader into multiple state readers.
+        ///
+        /// The bridge task starts when one of the returned readers is first
+        /// consumed.
         pub async fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Result<(#(#reader_typs)*), GetHandleError<K>>
         where
             T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -1595,29 +1693,46 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
         {
             let id = self.0.clone();
             let handle = self.get_handle(tag.clone())?;
+            let upstream = handle.lifeline();
+            let weak_handle = handle.downgrade();
             let capacity = handle.capacity();
-            let (mut rx, token) = handle.fanout();
             #(#decl_vars)*
+            #(#res_reader_inits)*
             let res_typ_name = std::any::type_name::<(#(#reader_typs)*)>();
-            tokio::spawn(async move {
-                tracing::info!("{id} | split_reader_{} | {tag:?} | {res_typ_name} -- start", #n);
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = token.cancelled() => break,
-                        r = rx.recv() => {
-                            match r {
-                                Ok((s_cur, _)) => {
-                                    let (#(#value_names)*) = func(s_cur.value);
-                                    #(#send_states)*
-                                },
-                                Err(_) => break,
+            #first_reader.set_upstreams(vec![upstream]);
+            #first_reader.defer_start(move |liveness| {
+                if liveness.is_closed() {
+                    return;
+                }
+                let Some(handle) = ArcHandle::upgrade(&weak_handle) else {
+                    liveness.close();
+                    return;
+                };
+                let (mut rx, token) = handle.fanout();
+                tokio::spawn(async move {
+                    tracing::info!("{id} | split_reader_{} | {tag:?} | {res_typ_name} -- start", #n);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => break,
+                            r = rx.recv() => {
+                                match r {
+                                    Ok((s_cur, _)) => {
+                                        let (#(#value_names)*) = func(s_cur.value);
+                                        #(#send_states)*
+                                    },
+                                    Err(_) => break,
+                                }
                             }
                         }
                     }
-                }
-                tracing::info!("{id} | split_reader_{} | {tag:?} | {res_typ_name} -- close", #n);
+                    liveness.close();
+                    tracing::info!("{id} | split_reader_{} | {tag:?} | {res_typ_name} -- close", #n);
+                });
             });
+            let start_handle = #first_reader.start_handle();
+            let liveness = #first_reader.liveness();
+            #(#adopt_readers)*
             Ok((#(#res_readers)*))
         }
     }.into()
@@ -1657,6 +1772,9 @@ pub fn split_reader_decl(input: TokenStream) -> TokenStream {
         .collect();
     quote!{
         /// Split a state reader into multiple state readers.
+        ///
+        /// The bridge task starts when one of the returned readers is first
+        /// consumed.
         fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Pin<Box<dyn Future<Output = Result<(#(#reader_typs)*), GetHandleError<Self::K>>> + Send>>
         where
             T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
@@ -2088,7 +2206,8 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
         let typ = format_ident!("T{i}");
         let tags = format_ident!("tags_{i}");
         let handles = format_ident!("handles_{i}");
-        let stream_map = format_ident!("stream_map_{i}");
+        let weaks = format_ident!("weaks_{i}");
+        let caches = format_ident!("caches_{i}");
         quote! {
             let #tags = self
                 .1
@@ -2105,10 +2224,38 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
                 .iter()
                 .map(|t| self.get_handle(t.clone()).unwrap())
                 .collect();
-            let mut #stream_map: StreamMap<#typ, _> = StreamMap::new();
-            for (t, h) in #tags.iter().zip(#handles.iter()) {
-                #stream_map.insert((*t).clone(), BroadcastStream::new(h.fanout().0));
+            let #weaks: Vec<_> = #handles.iter().map(|h| h.downgrade()).collect();
+            let #caches: Vec<_> = #handles.iter().map(|h| h.cache_r()).collect();
+        }
+    });
+    let upgrade_inits = (0..n).map(|i| {
+        let handles = format_ident!("handles_{i}");
+        let weaks = format_ident!("weaks_{i}");
+        quote! {
+            let mut #handles = Vec::with_capacity(#weaks.len());
+            for weak in &#weaks {
+                match ArcHandle::upgrade(weak) {
+                    Some(h) => #handles.push(h),
+                    None => {
+                        liveness.close();
+                        return;
+                    }
+                }
             }
+        }
+    });
+    let stream_map_inits = (0..n).map(|i| {
+        let tags = format_ident!("tags_{i}");
+        let handles = format_ident!("handles_{i}");
+        let stream_map = format_ident!("stream_map_{i}");
+        quote! {
+            let mut #stream_map = group_streams(&#tags, &#handles);
+        }
+    });
+    let upstream_inits = (0..n).map(|i| {
+        let handles = format_ident!("handles_{i}");
+        quote! {
+            upstreams.extend(#handles.iter().map(|h| h.lifeline()));
         }
     });
     let states_names = itertools::intersperse(
@@ -2123,11 +2270,11 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
         let decl_states = (0..n).map(|i| {
             let states = format_ident!("states_{i}");
             let tags = format_ident!("tags_{i}");
-            let handles = format_ident!("handles_{i}");
+            let caches = format_ident!("caches_{i}");
             quote! {
                 let #states = #tags.iter()
-                    .zip(#handles.iter())
-                    .map(|(t, h)| ((*t).clone(), h.value()))
+                    .zip(#caches.iter())
+                    .map(|(t, c)| ((*t).clone(), c.read().unwrap().value.clone()))
                     .collect::<Vec<_>>();
             }
         });
@@ -2164,6 +2311,10 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
         }
     });
     quote! {
+        /// Merge states of tags in the dimension of tag type.
+        ///
+        /// The bridge task starts when the returned reader is first consumed.
+        /// Events emitted before that are not replayed.
         pub async fn #method_name<#(#tag_typs)*, S, F>(&self, capacity: usize, func: F) -> Result<Reader<S>, TagGroupUsageError<K>>
         where
             #(#key_typ_cons)*
@@ -2176,20 +2327,32 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
                 return Err(TagGroupUsageError::DuplicatedTagTyps.into());
             }
             #(#decl_vars)*
-            #decl_get_all_states
+            let mut upstreams: Vec<_> = Vec::new();
+            #(#upstream_inits)*
             let id = self.0.clone();
             let (tx, _) = tokio::sync::broadcast::channel(capacity);
             let tx_c = tx.clone();
-            tokio::spawn(async move {
-                tracing::info!("{id} | {} -- start", #method_name_str);
-                loop {
-                    tokio::select! {
-                        #(#sel_branchs)*
-                    }
+            let mut reader = Reader::new(capacity, tx, Arc::pin(|| Box::pin(async move { Default::default() })));
+            reader.set_upstreams_all(upstreams);
+            reader.defer_start(move |liveness| {
+                if liveness.is_closed() {
+                    return;
                 }
-                tracing::info!("{id} | {} -- close", #method_name_str);
+                #(#upgrade_inits)*
+                #(#stream_map_inits)*
+                #decl_get_all_states
+                tokio::spawn(async move {
+                    tracing::info!("{id} | {} -- start", #method_name_str);
+                    loop {
+                        tokio::select! {
+                            #(#sel_branchs)*
+                        }
+                    }
+                    liveness.close();
+                    tracing::info!("{id} | {} -- close", #method_name_str);
+                });
             });
-            Ok(Reader::new(capacity, tx, Arc::pin(|| Box::pin(async move { Default::default() }))))
+            Ok(reader)
         }
     }
     .into()
@@ -2241,6 +2404,8 @@ pub fn merge_group_decl(input: TokenStream) -> TokenStream {
     .collect();
     quote! {
         /// Merge states of tags in the dimension of tag type.
+        ///
+        /// The bridge task starts when the returned reader is first consumed.
         /// * `capacity` - the capacity of new state channel.
         /// * `func` - how to merge states of tags of the same tag type.
         fn #method_name<#(#tag_typs)*, S, F>(&self, capacity: usize, func: F) -> Pin<Box<dyn Future<Output = Result<Reader<S>, TagGroupUsageError<Self::K>>> + Send>>
