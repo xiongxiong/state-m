@@ -1,17 +1,13 @@
 use state_m::*;
 use std::{fmt::Debug, marker::PhantomData, sync::Arc};
 
-#[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd, StateTag)]
-#[state_tag(assoc = String, label = format!("my_id_{}", self.0))]
-pub struct TagS(u8);
-
 #[derive(Clone, Debug, Default)]
 pub struct UnitS {
-    state_machine: StateMachine<TagS>,
+    state_machine: StateMachine<TagInner>,
 }
 
 impl HasStateMachine for UnitS {
-    type K = TagS;
+    type K = TagInner;
 
     fn state_machine(&self) -> &StateMachine<Self::K> {
         &self.state_machine
@@ -124,36 +120,36 @@ mod tests {
 
     #[tokio::test]
     async fn test_debug_state() -> Result<()> {
-        let sm: Arc<StateMachine<Tag<TagS, TagS, ()>>> = Default::default();
+        let sm: Arc<StateMachine<Tag<TagInner, TagInner, ()>>> = Default::default();
         assert_eq!(" | keys - 0", format!("{sm:?}"));
 
-        let sm = StateMachine::<Tag<TagS, TagS, ()>>::new("sm");
+        let sm = StateMachine::<Tag<TagInner, TagInner, ()>>::new("sm");
         assert_eq!("sm | keys - 0", format!("{sm:?}"));
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_struct_tag() -> Result<()> {
+    async fn test_enum_tag() -> Result<()> {
         init_tracing();
         let unit = UnitS::default();
-        unit.add_source(TagS(0), 10, None).await?;
+        unit.add_source(TagInner(0), 10, None).await?;
         for i in 0..10 {
-            unit.alter(TagS(0), format!("{i}")).await?;
+            unit.alter(TagInner(0), format!("{i}")).await?;
         }
         for i in 0..10 {
-            unit.amend(TagS(0), |v| format!("{v}_{}", i)).await?;
+            unit.amend(TagInner(0), |v| format!("{v}_{}", i)).await?;
         }
-        unit.wait_touch(TagS(0)).await?;
+        unit.wait_touch(TagInner(0)).await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn test_init() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.alter(TagInner(0), "0".into()).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b
             .add_reader(TagOuter(0, 0), unit_a.reader(TagInner(0))?)
             .await?;
@@ -164,7 +160,7 @@ mod tests {
     #[tokio::test]
     async fn test_alter() -> Result<()> {
         init_tracing();
-        let unit = Unit::<TagS, TagS>::new("X");
+        let unit = Unit::<TagInner, TagInner>::new("X");
         unit.add_source(TagInner(0), 10, None).await?;
         for i in 0..10 {
             unit.alter(TagInner(0), format!("{i}")).await?;
@@ -179,7 +175,7 @@ mod tests {
     #[tokio::test]
     async fn test_amend() -> Result<()> {
         init_tracing();
-        let unit = Unit::<TagS, TagS>::new("X");
+        let unit = Unit::<TagInner, TagInner>::new("X");
         unit.add_source(TagOuterEx3, 10, None).await?;
         let unit_c = unit.clone();
         let h_1 = tokio::spawn(async move {
@@ -215,9 +211,9 @@ mod tests {
     #[tokio::test]
     async fn test_wait() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b
             .add_reader(TagOuter(0, 0), unit_a.reader(TagInner(0))?)
             .await?;
@@ -230,9 +226,9 @@ mod tests {
     #[tokio::test]
     async fn test_extend() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b
             .add_reader(TagOuterEx1, unit_a.reader(TagInner(0))?.derive())
             .await?;
@@ -254,9 +250,9 @@ mod tests {
     #[tokio::test]
     async fn test_derive_starts_on_add() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
 
         let mapped = Arc::new(AtomicUsize::new(0));
         let mapped_c = mapped.clone();
@@ -286,9 +282,9 @@ mod tests {
     #[tokio::test]
     async fn test_derive_chain_starts_from_leaf() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
 
         // The intermediate reader is never added to a state machine; adding
         // the leaf must start the whole upstream chain.
@@ -311,12 +307,12 @@ mod tests {
     #[tokio::test]
     async fn test_derive_clone_single_bridge() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         let reader = unit_a.reader(TagInner(0))?.derive_by(|s: String| s.len());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
-        let unit_c = Unit::<TagS, TagS>::new("C");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
+        let unit_c = Unit::<TagInner, TagInner>::new("C");
         unit_b
             .add_reader(TagOuterEx2(OuterEx2::default()), reader.clone())
             .await?;
@@ -359,7 +355,7 @@ mod tests {
     #[tokio::test]
     async fn test_reader_closed_after_source_delete() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         let reader = unit_a.reader(TagInner(0))?;
         let derived = reader.clone().derive_by(|s: String| s.len());
@@ -370,7 +366,7 @@ mod tests {
         assert!(reader.is_closed());
         assert!(derived.is_closed(), "closure must propagate through derive");
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         let res = unit_b
             .add_reader(TagOuterEx2(OuterEx2::default()), derived)
             .await;
@@ -381,11 +377,11 @@ mod tests {
     #[tokio::test]
     async fn test_derived_reader_closed_when_bridge_exits() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         let reader = unit_a.reader(TagInner(0))?.derive_by(|s: String| s.len());
         let probe = reader.clone();
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b
             .add_reader(TagOuterEx2(OuterEx2::default()), reader)
             .await?;
@@ -399,7 +395,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(probe.is_closed());
 
-        let unit_c = Unit::<TagS, TagS>::new("C");
+        let unit_c = Unit::<TagInner, TagInner>::new("C");
         let res = unit_c
             .add_reader(TagOuterEx2(OuterEx2::default()), probe)
             .await;
@@ -410,7 +406,7 @@ mod tests {
     #[tokio::test]
     async fn test_merge_reader_starts_lazily_and_closes() -> Result<()> {
         init_tracing();
-        let unit = Unit::<TagS, TagS>::new("A");
+        let unit = Unit::<TagInner, TagInner>::new("A");
         unit.add_source(TagInner(0), 10, None).await?;
         unit.add_source(TagInner(1), 10, None).await?;
         let merged = unit
@@ -425,7 +421,7 @@ mod tests {
         unit.wait_alter(TagInner(0), "pre".into()).await?;
         assert!(!probe.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b.add_reader(TagOuter(0, 0), merged).await?;
         unit.wait_alter(TagInner(0), "hello".into()).await?;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -443,7 +439,7 @@ mod tests {
     #[tokio::test]
     async fn test_merge_reader_closed_when_upstream_sm_dropped() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
         let merged = unit_a
@@ -455,7 +451,7 @@ mod tests {
         drop(unit_a);
         assert!(probe.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         let res = unit_b.add_reader(TagOuter(0, 0), merged).await;
         assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
         Ok(())
@@ -464,7 +460,7 @@ mod tests {
     #[tokio::test]
     async fn test_split_reader_closed_when_upstream_sm_dropped() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         let (reader_new, reader_len) = unit_a
             .split_reader_2(TagInner(0), |v: String| (format!("NEW_{v}"), v.len()))
@@ -476,7 +472,7 @@ mod tests {
         assert!(probe.is_closed());
         assert!(reader_len.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         let res = unit_b.add_reader(TagOuter(0, 0), reader_new).await;
         assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
         Ok(())
@@ -485,7 +481,7 @@ mod tests {
     #[tokio::test]
     async fn test_merge_group_closed_when_upstream_sm_dropped() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagOuter(0, 0), 10, None).await?;
         let group = unit_a
@@ -510,7 +506,7 @@ mod tests {
         assert!(probe_group.is_closed());
         assert!(probe_grouped.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         let res = unit_b.add_reader(TagOuter(0, 1), group).await;
         assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
         Ok(())
@@ -519,7 +515,7 @@ mod tests {
     #[tokio::test]
     async fn test_influx_closed_when_upstream_sm_dropped() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
         let reader_0 = unit_a.reader(TagInner(0))?;
@@ -535,7 +531,7 @@ mod tests {
         assert!(probe_merged.is_closed());
         assert!(probe_grouped.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         let res = unit_b.add_reader(TagOuter(0, 0), merged).await;
         assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
         Ok(())
@@ -544,7 +540,7 @@ mod tests {
     #[tokio::test]
     async fn test_merge_group_starts_lazily() -> Result<()> {
         init_tracing();
-        let unit = Unit::<TagS, TagS>::new("A");
+        let unit = Unit::<TagInner, TagInner>::new("A");
         unit.add_source(TagInner(0), 10, None).await?;
         unit.add_source(TagInner(1), 10, None).await?;
         let merged = unit
@@ -561,7 +557,7 @@ mod tests {
         unit.wait_alter(TagInner(0), "hello".into()).await?;
         assert!(!probe.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b.add_reader(TagOuter(0, 0), merged).await?;
         assert_eq!("", unit_b.value(TagOuter(0, 0))?);
         unit.wait_alter(TagInner(1), "world".into()).await?;
@@ -573,7 +569,7 @@ mod tests {
     #[tokio::test]
     async fn test_merge_group_sm_starts_lazily() -> Result<()> {
         init_tracing();
-        let unit = Unit::<TagS, TagS>::new("A");
+        let unit = Unit::<TagInner, TagInner>::new("A");
         unit.add_source(TagInner(0), 10, None).await?;
         unit.add_source(TagOuter(0, 0), 10, None).await?;
         let merged = unit
@@ -589,7 +585,7 @@ mod tests {
         unit.wait_alter(TagInner(0), "hello".into()).await?;
         assert!(!probe.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b.add_reader(TagOuter(0, 1), merged).await?;
         unit.wait_alter(TagInner(0), "world".into()).await?;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -600,7 +596,7 @@ mod tests {
     #[tokio::test]
     async fn test_influx_group_sm_starts_lazily() -> Result<()> {
         init_tracing();
-        let unit = Unit::<TagS, TagS>::new("A");
+        let unit = Unit::<TagInner, TagInner>::new("A");
         unit.add_source(TagInner(0), 10, None).await?;
         let merged = unit.influx_group::<TagInner>(10).await?;
         let probe = merged.clone();
@@ -608,7 +604,7 @@ mod tests {
         unit.wait_alter(TagInner(0), "hello".into()).await?;
         assert!(!probe.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b.add_reader(TagOuter(0, 0), merged).await?;
         unit.wait_alter(TagInner(0), "world".into()).await?;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -619,7 +615,7 @@ mod tests {
     #[tokio::test]
     async fn test_influx_reader_starts_lazily() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
         let mapped = Arc::new(AtomicUsize::new(0));
@@ -637,7 +633,7 @@ mod tests {
         assert_eq!(0, mapped.load(Ordering::SeqCst));
         assert!(!merged.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b.add_reader(TagOuter(0, 0), merged).await?;
         assert_eq!("", unit_b.value(TagOuter(0, 0))?);
         unit_a.wait_alter(TagInner(0), "world".into()).await?;
@@ -650,7 +646,7 @@ mod tests {
     #[tokio::test]
     async fn test_influx_group_starts_lazily() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
         let mapped = Arc::new(AtomicUsize::new(0));
@@ -668,7 +664,7 @@ mod tests {
         assert_eq!(0, mapped.load(Ordering::SeqCst));
         assert!(!merged.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b.add_reader(TagOuter(0, 0), merged).await?;
         unit_a.wait_alter(TagInner(0), "world".into()).await?;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -680,7 +676,7 @@ mod tests {
     #[tokio::test]
     async fn test_split_reader_starts_lazily() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         let (reader_new, reader_len) = unit_a
             .split_reader_2(TagInner(0), |v: String| (format!("NEW_{v}"), v.len()))
@@ -691,8 +687,8 @@ mod tests {
         assert!(!probe.is_closed());
         assert!(!reader_len.is_closed());
 
-        let unit_b = Unit::<TagS, TagS>::new("B");
-        let unit_c = Unit::<TagS, TagS>::new("C");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
+        let unit_c = Unit::<TagInner, TagInner>::new("C");
         unit_b.add_reader(TagOuter(0, 0), reader_new).await?;
         unit_c
             .add_reader(TagOuterEx2(OuterEx2::default()), reader_len)
@@ -711,7 +707,7 @@ mod tests {
     async fn test_default_reader_is_closed() -> Result<()> {
         let reader = Reader::<usize>::default();
         assert!(reader.is_closed());
-        let unit = Unit::<TagS, TagS>::new("B");
+        let unit = Unit::<TagInner, TagInner>::new("B");
         let res = unit
             .add_reader(TagOuterEx2(OuterEx2::default()), reader)
             .await;
@@ -722,9 +718,9 @@ mod tests {
     #[tokio::test]
     async fn test_delete() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b
             .add_reader(TagOuter(0, 0), unit_a.reader(TagInner(0))?)
             .await?;
@@ -740,10 +736,10 @@ mod tests {
     #[tokio::test]
     async fn test_watch() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b
             .add_reader(TagOuter(0, 0), unit_a.reader(TagInner(0))?)
             .await?;
@@ -774,10 +770,10 @@ mod tests {
     #[tokio::test]
     async fn test_influx_reader() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         let reader_0 = unit_a.reader(TagInner(0))?;
         let reader_1 = unit_a.reader(TagInner(1))?;
         let reader_m = influx_reader_2(
@@ -799,10 +795,10 @@ mod tests {
     #[tokio::test]
     async fn test_influx_group() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         let reader_0 = unit_a.reader(TagInner(0))?;
         let reader_1 = unit_a.reader(TagInner(1))?;
         let reader_m = influx_group(
@@ -826,10 +822,10 @@ mod tests {
     #[tokio::test]
     async fn test_merge() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b
             .add_reader(TagOuter(0, 0), unit_a.reader(TagInner(0))?)
             .await?;
@@ -855,7 +851,7 @@ mod tests {
     #[tokio::test]
     async fn test_merge_group() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
         let reader = unit_a
@@ -878,9 +874,9 @@ mod tests {
     #[tokio::test]
     async fn test_split() -> Result<()> {
         init_tracing();
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b
             .add_reader(TagOuter(0, 0), unit_a.reader(TagInner(0))?)
             .await?;
@@ -911,11 +907,11 @@ mod tests {
         init_tracing();
         const COUNT: usize = 1000;
         let door = Arc::new(Door::new());
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a
             .add_source(TagInner(0), 10, Some(vec![Arc::new(door.clone())]))
             .await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b
             .add_reader(TagOuter(0, 0), unit_a.reader(TagInner(0))?)
             .await?;
@@ -964,11 +960,11 @@ mod tests {
         init_tracing();
         const COUNT: usize = 1000;
         let barriers = Arc::new(Barriers::new());
-        let unit_a = Unit::<TagS, TagS>::new("A");
+        let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a
             .add_source(TagInner(0), 10, Some(vec![Arc::new(barriers.clone())]))
             .await?;
-        let unit_b = Unit::<TagS, TagS>::new("B");
+        let unit_b = Unit::<TagInner, TagInner>::new("B");
         unit_b
             .add_reader(TagOuter(0, 0), unit_a.reader(TagInner(0))?)
             .await?;

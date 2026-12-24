@@ -730,44 +730,10 @@ fn state_tag_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
                 quotes.push(q_is_tag);
             }
         }
-        syn::Data::Struct(_) => {
-            let (args, attr_span) = state_tag_args(&input.attrs, input.ident.span())?;
-            if args.generics.is_some() {
-                return Err(syn::Error::new_spanned(
-                    &input.ident,
-                    "attribute [generics] can only be used on enum variants.",
-                ));
-            }
-            let typ = match args.clone().assoc.internal() {
-                Some(typ) => typ,
-                None => {
-                    return Err(syn::Error::new(
-                        attr_span,
-                        format!(
-                            "Attribute property '{}' is necessary.",
-                            AttributePropertyAssocMarker::KEYWORD
-                        ),
-                    ));
-                }
-            };
-            quotes.push(quote! {
-                impl #q_i_g_args StateTag for #i_ident #q_i_g_args #i_where {
-                    type Value = #typ;
-                    const HIDDEN: bool = false;
-                    const RECORD: bool = true;
-                }
-
-                impl #q_i_g_args KeyIsTag<#i_ident> for #i_ident #q_i_g_args #i_where {
-                    fn predicate(&self) -> bool {
-                        true
-                    }
-                }
-            });
-        }
         _ => {
             return Err(syn::Error::new_spanned(
                 &input.ident,
-                "StateTag can only be derived for enums and structs.",
+                "StateTag can only be derived for enums.",
             ));
         }
     };
@@ -2441,4 +2407,32 @@ pub fn merge_group_impl(input: TokenStream) -> TokenStream {
         }
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_tag_rejects_structs() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[derive(Clone)]
+            struct Bad {
+                value: u8,
+            }
+        };
+        let err = state_tag_impl(input).expect_err("structs are no longer supported");
+        assert!(err.to_string().contains("enums"));
+    }
+
+    #[test]
+    fn state_tag_accepts_enums() {
+        let input: DeriveInput = syn::parse_quote! {
+            enum Tag {
+                #[state_tag(assoc = String)]
+                One,
+            }
+        };
+        assert!(state_tag_impl(input).is_ok());
+    }
 }
