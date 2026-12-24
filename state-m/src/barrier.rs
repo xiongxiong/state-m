@@ -13,6 +13,28 @@ pub trait AsPassCheck: Debug {
     fn notified(&self) -> Notified<'_>;
 }
 
+/// Wait until `check` is open without missing a wakeup.
+///
+/// Checking `is_open()` and then awaiting `notified()` races with `open()`:
+/// a notification delivered between the check and the registration is lost and
+/// the waiter sleeps forever. Registering with [`Notified::enable`] first
+/// closes that window; the state is re-checked afterwards, and the loop also
+/// covers a check that closes again before the waiter observes it.
+pub async fn wait_open<C>(check: &C)
+where
+    C: AsPassCheck + ?Sized,
+{
+    loop {
+        let notified = check.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if check.is_open() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 impl<T> AsPassCheck for Arc<T>
 where
     T: AsPassCheck,
@@ -103,6 +125,48 @@ mod tests {
     use super::*;
     use tokio::task::JoinSet;
 
+    /// `is_open()` flips the check open and notifies while the waiter is
+    /// between its state check and registration. `wait_open` must not miss
+    /// that notification.
+    #[derive(Default)]
+    struct NotifyOnCheck {
+        open: AtomicBool,
+        fired: AtomicBool,
+        notify: Notify,
+    }
+
+    impl std::fmt::Debug for NotifyOnCheck {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("NotifyOnCheck").finish()
+        }
+    }
+
+    impl AsPassCheck for NotifyOnCheck {
+        fn is_open(&self) -> bool {
+            if self.open.load(Ordering::Acquire) {
+                return true;
+            }
+            if !self.fired.swap(true, Ordering::AcqRel) {
+                self.open.store(true, Ordering::Release);
+                self.notify.notify_waiters();
+            }
+            false
+        }
+
+        fn notified(&self) -> Notified<'_> {
+            self.notify.notified()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wait_open_no_lost_wakeup() {
+        let check = NotifyOnCheck::default();
+        tokio::time::timeout(std::time::Duration::from_millis(100), wait_open(&check))
+            .await
+            .expect("wait_open missed the notification");
+        assert!(check.is_open());
+    }
+
     #[tokio::test]
     async fn test_door() {
         let res: Arc<AtomicUsize> = Default::default();
@@ -114,7 +178,7 @@ mod tests {
                     res.fetch_add(1, Ordering::AcqRel);
                 } else {
                     println!("door is closed");
-                    door.notified().await;
+                    wait_open(&door).await;
                     println!("door is open now");
                     res.fetch_add(10, Ordering::AcqRel);
                 }
@@ -155,7 +219,7 @@ mod tests {
                     res.fetch_add(1, Ordering::AcqRel);
                 } else {
                     println!("door is closed");
-                    barriers.notified().await;
+                    wait_open(&barriers).await;
                     println!("door is open now");
                     res.fetch_add(10, Ordering::AcqRel);
                 }

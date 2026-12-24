@@ -11,8 +11,8 @@
 // #[derive(Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, StateTag)]
 // pub enum Tag<A, B>
 // where
-//     A: AsKey + KvAssoc,
-//     B: AsKey + KvAssoc,
+//     A: AsKey + StateTag,
+//     B: AsKey + StateTag,
 // {
 //     #[state_tag(generics = <A>, assoc = A::Value, label = format!("unit"))]
 //     Unit(PhantomData<A>),

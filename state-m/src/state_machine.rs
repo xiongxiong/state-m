@@ -1,5 +1,5 @@
 use crate::{
-    AsKey, AsState, DebugState, IsHidden, IsRecord, KeyIsTag, KvAssoc, State, StateEvent,
+    AsKey, AsState, DebugState, KeyIsTag, State, StateEvent, StateTag,
     barrier::AsPassCheck,
     handle::{ArcHandle, AsHandle, Handle, StateChangeError as HandleStateChangeError},
     reader::Reader,
@@ -33,17 +33,7 @@ type GroupItems<T> = (Vec<T>, Vec<ArcHandle<T>>);
 /// Build a merged event stream from a group's handles.
 fn group_streams<T>(tags: &[T], handles: &[ArcHandle<T>]) -> StreamMap<T, Fanout<T::Value>>
 where
-    T: 'static
-        + Clone
-        + Debug
-        + Eq
-        + std::hash::Hash
-        + IsHidden
-        + IsRecord
-        + KvAssoc
-        + Send
-        + Sync
-        + Unpin,
+    T: 'static + Clone + Debug + Eq + std::hash::Hash + StateTag + Send + Sync + Unpin,
     T::Value: AsState,
 {
     let mut stream_map: StreamMap<T, Fanout<T::Value>> = StreamMap::new();
@@ -84,7 +74,7 @@ where
 {
     fn get_handle<T>(&self, tag: T) -> Result<ArcHandle<T>, GetHandleError<K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         let k = tag.clone().into();
@@ -134,7 +124,7 @@ where
     /// * `tag` - the `Tag` of the source.
     pub fn is_source<T>(&self, tag: T) -> Result<bool, GetHandleError<K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.get_handle(tag).map(|v| v.is_source())
@@ -143,7 +133,7 @@ where
     /// Remove state source from state machine.
     pub fn del_handle<T>(&self, tag: &T) -> Result<bool, GetHandleError<K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         match self.1.remove(&tag.clone().into()) {
@@ -185,7 +175,7 @@ where
     /// Get reader of tag.
     pub fn reader<T>(&self, tag: T) -> Result<Reader<T::Value>, GetHandleError<K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.reader())
@@ -211,7 +201,7 @@ where
     /// Get value of tag.
     pub fn value<T>(&self, tag: T) -> Result<T::Value, GetHandleError<K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.value())
@@ -220,7 +210,7 @@ where
     /// Get state of tag.
     pub fn state<T>(&self, tag: T) -> Result<State<T::Value>, GetHandleError<K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.state())
@@ -234,7 +224,7 @@ where
         pass_checks: Option<Vec<Arc<dyn AsPassCheck + Send + Sync>>>,
     ) -> Result<(), AddHandleError<K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         let k = tag.clone().into();
@@ -259,7 +249,7 @@ where
         reader: Reader<T::Value>,
     ) -> Result<(), AddHandleError<K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         let k = tag.clone().into();
@@ -283,7 +273,7 @@ where
     /// Touch a tag, trigger an state event using the value same as before.
     pub async fn touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.touch().await?)
@@ -292,7 +282,7 @@ where
     /// Touch a tag, trigger an state event using the value which is same as before, and wait the event arriving all readers.
     pub async fn wait_touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.wait_touch().await?)
@@ -301,7 +291,7 @@ where
     /// Change a tag forcefully, ignore whether the value has changed.
     pub async fn force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.force(s).await?)
@@ -310,7 +300,7 @@ where
     /// Change a tag forcefully, ignore whether the value has changed, and wait the event arriving all readers.
     pub async fn wait_force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.wait_force(s).await?)
@@ -319,7 +309,7 @@ where
     /// Alter a tag, if the value is same as before, no state event will be triggered.
     pub async fn alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.alter(s).await?)
@@ -333,7 +323,7 @@ where
         s_cmp: T::Value,
     ) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.cmp_alter(s, s_cmp).await?)
@@ -342,7 +332,7 @@ where
     /// Alter a tag, and wait the event arriving all readers, if the value is same as before, no state event will be triggered.
     pub async fn wait_alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.wait_alter(s).await?)
@@ -356,7 +346,7 @@ where
         s_cmp: T::Value,
     ) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.wait_cmp_alter(s, s_cmp).await?)
@@ -369,7 +359,7 @@ where
         f: impl FnOnce(T::Value) -> T::Value + Send,
     ) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.amend(f).await?)
@@ -384,7 +374,7 @@ where
         s_cmp: T::Value,
     ) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.cmp_amend(f, s_cmp).await?)
@@ -397,7 +387,7 @@ where
         f: impl FnOnce(T::Value) -> T::Value + Send,
     ) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.wait_amend(f).await?)
@@ -412,7 +402,7 @@ where
         s_cmp: T::Value,
     ) -> Result<(), StateChangeError<T, K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         Ok(self.get_handle(tag)?.wait_cmp_amend(f, s_cmp).await?)
@@ -421,7 +411,7 @@ where
     /// Watch a tag, and responds to it's state events.
     pub async fn watch<T, F>(&self, tag: T, func: F) -> Result<CancellationToken, GetHandleError<K>>
     where
-        T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
         F: 'static
             + Fn(
@@ -467,9 +457,7 @@ where
             + Eq
             + std::hash::Hash
             + Into<K>
-            + IsHidden
-            + IsRecord
-            + KvAssoc
+            + StateTag
             + Ord
             + PartialEq
             + PartialOrd
@@ -511,9 +499,7 @@ where
             + Eq
             + std::hash::Hash
             + Into<K>
-            + IsHidden
-            + IsRecord
-            + KvAssoc
+            + StateTag
             + Ord
             + PartialEq
             + PartialOrd
@@ -587,9 +573,7 @@ where
             + Eq
             + std::hash::Hash
             + Into<K>
-            + IsHidden
-            + IsRecord
-            + KvAssoc
+            + StateTag
             + Ord
             + PartialEq
             + PartialOrd
@@ -608,7 +592,7 @@ where
         let mut reader = Reader::new(
             capacity,
             tx,
-            Arc::pin(|| Box::pin(async move { Default::default() })),
+            Arc::pin(|| Box::pin(async move { State::unset() })),
         );
         reader.set_upstreams_all(upstreams);
         reader.defer_start(move |liveness| {
@@ -662,9 +646,7 @@ where
             + Eq
             + std::hash::Hash
             + Into<K>
-            + IsHidden
-            + IsRecord
-            + KvAssoc
+            + StateTag
             + Ord
             + PartialEq
             + Send
@@ -685,7 +667,7 @@ where
         let mut reader = Reader::new(
             capacity,
             tx,
-            Arc::pin(|| Box::pin(async move { Default::default() })),
+            Arc::pin(|| Box::pin(async move { State::unset() })),
         );
         reader.set_upstreams_all(upstreams);
         reader.defer_start(move |liveness| {
@@ -837,7 +819,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `tag` - the `Tag` of the source.
     fn is_source<T>(&self, tag: T) -> Result<bool, GetHandleError<Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().is_source(tag)
@@ -854,7 +836,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         pass_checks: Option<Vec<Arc<dyn AsPassCheck + Send + Sync>>>,
     ) -> Result<(), AddHandleError<Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine()
@@ -871,7 +853,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         reader: Reader<T::Value>,
     ) -> Result<(), AddHandleError<Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().add_reader(tag, reader).await
@@ -881,7 +863,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `tag` - the `Tag` of the handle to be deleted.
     fn del_handle<T>(&self, tag: &T) -> Result<bool, GetHandleError<Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().del_handle(tag)
@@ -910,7 +892,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `tag` - the `Tag` of the handle which you want to get a reader from it.
     fn reader<T>(&self, tag: T) -> Result<Reader<T::Value>, GetHandleError<Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().reader(tag)
@@ -934,7 +916,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `tag` - the `Tag` of the handle which you want to get state value from it.
     fn value<T>(&self, tag: T) -> Result<T::Value, GetHandleError<Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().value(tag)
@@ -944,7 +926,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `tag` - the `Tag` of the handle which you want to get state from it.
     fn state<T>(&self, tag: T) -> Result<State<T::Value>, GetHandleError<Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().state(tag)
@@ -954,7 +936,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `tag` - the `Tag` of the handle which you want to touch.
     async fn touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().touch(tag).await
@@ -964,7 +946,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `tag` - the `Tag` of the handle which you want to touch.
     async fn wait_touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().wait_touch(tag).await
@@ -975,7 +957,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `s` - the state to set.
     async fn force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().force(tag, s).await
@@ -986,7 +968,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `s` - the state to set.
     async fn wait_force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().wait_force(tag, s).await
@@ -997,7 +979,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `s` - the state to set.
     async fn alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().alter(tag, s).await
@@ -1014,7 +996,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         s_cmp: T::Value,
     ) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().cmp_alter(tag, s, s_cmp).await
@@ -1025,7 +1007,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// * `s` - the state to set.
     async fn wait_alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().wait_alter(tag, s).await
@@ -1042,7 +1024,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         s_cmp: T::Value,
     ) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().wait_cmp_alter(tag, s, s_cmp).await
@@ -1057,7 +1039,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         f: impl FnOnce(T::Value) -> T::Value + Send,
     ) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().amend(tag, f).await
@@ -1074,7 +1056,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         s_cmp: T::Value,
     ) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().cmp_amend(tag, f, s_cmp).await
@@ -1089,7 +1071,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         f: impl FnOnce(T::Value) -> T::Value + Send,
     ) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().wait_amend(tag, f).await
@@ -1106,7 +1088,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         s_cmp: T::Value,
     ) -> Result<(), StateChangeError<T, Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
         self.state_machine().wait_cmp_amend(tag, f, s_cmp).await
@@ -1126,7 +1108,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         func: F,
     ) -> Result<CancellationToken, GetHandleError<Self::K>>
     where
-        T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+        T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
         F: 'static
             + Fn(
@@ -1151,9 +1133,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
             + Eq
             + std::hash::Hash
             + Into<Self::K>
-            + IsHidden
-            + IsRecord
-            + KvAssoc
+            + StateTag
             + Ord
             + PartialEq
             + PartialOrd
@@ -1187,9 +1167,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
             + Eq
             + std::hash::Hash
             + Into<Self::K>
-            + IsHidden
-            + IsRecord
-            + KvAssoc
+            + StateTag
             + Ord
             + PartialEq
             + PartialOrd
@@ -1220,9 +1198,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
             + Eq
             + std::hash::Hash
             + Into<Self::K>
-            + IsHidden
-            + IsRecord
-            + KvAssoc
+            + StateTag
             + Ord
             + PartialEq
             + Send
@@ -1294,7 +1270,7 @@ impl<M> UseStateMachine for M where M: 'static + HasStateMachine + Send + Sync {
 #[derive(Debug, Error)]
 pub enum StateChangeError<T, K>
 where
-    T: Debug + Into<K> + KvAssoc,
+    T: Debug + Into<K> + StateTag,
     T::Value: Debug + Default + PartialEq,
     K: AsKey,
 {

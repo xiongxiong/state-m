@@ -14,18 +14,15 @@ pub use state_m_macro::StateTag;
 pub use state_machine::*;
 use std::{fmt::Debug, hash::Hash};
 
-/// Associate a Key type and a Value type.
-pub trait KvAssoc {
+/// Compile-time metadata and associated value type of a state tag.
+pub trait StateTag {
+    /// Type of the state value associated with the tag.
     type Value;
-}
 
-/// If hidden the tag in debug_state or not
-pub trait IsHidden {
+    /// If the tag is hidden in `debug_state` or not.
     const HIDDEN: bool;
-}
 
-/// If record changes of the tag in log
-pub trait IsRecord {
+    /// If changes of the tag are recorded in the log or not.
     const RECORD: bool;
 }
 

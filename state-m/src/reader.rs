@@ -14,7 +14,8 @@ use std::{
 use tokio::sync::broadcast::{Receiver, Sender, WeakSender, channel, error::RecvError};
 use tokio_stream::{StreamExt as _, StreamMap, wrappers::BroadcastStream};
 
-pub type GetIni<S> = Pin<Arc<dyn Fn() -> Pin<Box<dyn Future<Output = S> + Send>> + Send + Sync>>;
+pub type GetIni<S> =
+    Pin<Arc<dyn Fn() -> Pin<Box<dyn Future<Output = State<S>> + Send>> + Send + Sync>>;
 
 /// Starts a bridge task on first use, at most once.
 ///
@@ -103,7 +104,7 @@ where
         Self {
             inner,
             cache_r: Default::default(),
-            get_ini: Arc::pin(|| Box::pin(async move { Default::default() })),
+            get_ini: Arc::pin(|| Box::pin(async move { State::unset() })),
             start: StartOnce::ready(),
         }
     }
@@ -204,7 +205,7 @@ where
 
     /// Get initial value of a reader
     pub async fn init_value(&self) -> S {
-        self.get_ini.as_ref()().await
+        self.get_ini.as_ref()().await.value
     }
 }
 
@@ -279,8 +280,12 @@ where
             let get_ini_sc = get_ini_s.clone();
             let arc_f_cc = arc_f_c.clone();
             Box::pin(async move {
-                let s = get_ini_sc.as_ref()().await;
-                arc_f_cc.as_ref()(s).await
+                let state = get_ini_sc.as_ref()().await;
+                let value = arc_f_cc.as_ref()(state.value).await;
+                State {
+                    value,
+                    timestamp: state.timestamp,
+                }
             })
         });
         let mut reader = Reader::from_parts(
@@ -352,7 +357,7 @@ where
         capacity,
         tx,
         Arc::new(pass_checks),
-        Arc::pin(|| Box::pin(async move { T::default() })),
+        Arc::pin(|| Box::pin(async move { State::unset() })),
     );
     reader.set_upstreams_all(upstreams);
     reader.defer_start(move |liveness| {

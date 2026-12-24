@@ -26,8 +26,8 @@ use state_m::*;
 #[derive(Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, StateTag)]
 pub enum Tag<IdI, IdO>
 where
-    IdI: AsKey + KvAssoc,
-    IdO: AsKey + KvAssoc,
+    IdI: AsKey + StateTag,
+    IdO: AsKey + StateTag,
 {
     #[state_tag(assoc = String, label = format!("inner_{}", self.0))]
     Inner(usize),
@@ -55,16 +55,16 @@ where
 #[derive(Clone, Debug, Default)]
 pub struct Unit<IdI, IdO>
 where
-    IdI: AsKey + KvAssoc,
-    IdO: AsKey + KvAssoc,
+    IdI: AsKey + StateTag,
+    IdO: AsKey + StateTag,
 {
     state_machine: StateMachine<Tag<IdI, IdO>>,
 }
 
 impl<IdI, IdO> Unit<IdI, IdO>
 where
-    IdI: AsKey + KvAssoc,
-    IdO: AsKey + KvAssoc,
+    IdI: AsKey + StateTag,
+    IdO: AsKey + StateTag,
 {
     pub fn new(id: &str) -> Arc<Self> {
         Arc::new(Self {

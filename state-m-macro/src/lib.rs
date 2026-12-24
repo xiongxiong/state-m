@@ -653,52 +653,22 @@ fn state_tag_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
                 };
                 quotes.push(q_try_from);
 
-                // KvAssoc
+                // StateTag
+                let hidden = match args.hidden.internal() {
+                    Some(lit) => lit.value,
+                    None => false,
+                };
+                let record = match args.record.internal() {
+                    Some(lit) => lit.value,
+                    None => true,
+                };
                 quotes.push(quote! {
-                    impl #q_t_g_args KvAssoc for #t_name #q_t_g_args #q_t_where {
+                    impl #q_t_g_args StateTag for #t_name #q_t_g_args #q_t_where {
                         type Value = #assoc_typ;
+                        const HIDDEN: bool = #hidden;
+                        const RECORD: bool = #record;
                     }
                 });
-
-                // IsHidden
-                let q_is_hidden = match args.hidden.internal() {
-                    Some(lit) => {
-                        let hidden = lit.value;
-                        quote! {
-                            impl #q_t_g_args IsHidden for #t_name #q_t_g_args #q_t_where {
-                                const HIDDEN: bool = #hidden;
-                            }
-                        }
-                    }
-                    None => {
-                        quote! {
-                            impl #q_t_g_args IsHidden for #t_name #q_t_g_args #q_t_where {
-                                const HIDDEN: bool = false;
-                            }
-                        }
-                    }
-                };
-                quotes.push(q_is_hidden);
-
-                // IsRecord
-                let q_is_record = match args.record.internal() {
-                    Some(lit) => {
-                        let record = lit.value;
-                        quote! {
-                            impl #q_t_g_args IsRecord for #t_name #q_t_g_args #q_t_where {
-                                const RECORD: bool = #record;
-                            }
-                        }
-                    }
-                    None => {
-                        quote! {
-                            impl #q_t_g_args IsRecord for #t_name #q_t_g_args #q_t_where {
-                                const RECORD: bool = true;
-                            }
-                        }
-                    }
-                };
-                quotes.push(q_is_record);
 
                 // Debug
                 let q_debug = match args.label.internal() {
@@ -781,15 +751,9 @@ fn state_tag_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
                 }
             };
             quotes.push(quote! {
-                impl #q_i_g_args KvAssoc for #i_ident #q_i_g_args #i_where {
+                impl #q_i_g_args StateTag for #i_ident #q_i_g_args #i_where {
                     type Value = #typ;
-                }
-
-                impl #q_i_g_args IsHidden for #i_ident #q_i_g_args #i_where {
                     const HIDDEN: bool = false;
-                }
-
-                impl #q_i_g_args IsRecord for #i_ident #q_i_g_args #i_where {
                     const RECORD: bool = true;
                 }
 
@@ -931,7 +895,7 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
                 capacity,
                 tx,
                 Arc::new(pass_checks),
-                Arc::pin(|| Box::pin(async move { T::default() })),
+                Arc::pin(|| Box::pin(async move { State::unset() })),
             );
             reader.set_upstreams_all(upstreams);
             reader.defer_start(move |liveness| {
@@ -986,7 +950,7 @@ pub fn watch_sm(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1151,7 +1115,7 @@ pub fn watch_decl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1214,7 +1178,7 @@ pub fn watch_impl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1293,7 +1257,7 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1437,7 +1401,7 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
             #(#handle_vars)*
             #chan_decl
             let upstreams: Vec<_> = vec![#(#upstreams)*];
-            let mut reader = Reader::new(capacity, tx, Arc::pin(|| Box::pin(async move { Default::default() })));
+            let mut reader = Reader::new(capacity, tx, Arc::pin(|| Box::pin(async move { State::unset() })));
             reader.set_upstreams(upstreams);
             reader.defer_start(move |liveness| {
                 if liveness.is_closed() {
@@ -1493,7 +1457,7 @@ pub fn merge_reader_decl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1549,7 +1513,7 @@ pub fn merge_reader_impl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+                #typ: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
                 #typ::Value: AsState,
             }
         })
@@ -1664,7 +1628,7 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
             let reader_name = &reader_names[i];
             let tx_name = format_ident!("tx_{}", i);
             quote! {
-                let mut #reader_name = Reader::new(capacity, #tx_name, Arc::pin(|| Box::pin(async move { Default::default() })));
+                let mut #reader_name = Reader::new(capacity, #tx_name, Arc::pin(|| Box::pin(async move { State::unset() })));
             }
         })
         .collect::<Vec<_>>();
@@ -1686,7 +1650,7 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
         /// consumed.
         pub async fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Result<(#(#reader_typs)*), GetHandleError<K>>
         where
-            T: 'static + Clone + Debug + Into<K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+            T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
             T::Value: AsState,
             F: 'static + Fn(T::Value) -> (#(#state_typs)*) + Send,
             #(#state_typ_cons)*
@@ -1777,7 +1741,7 @@ pub fn split_reader_decl(input: TokenStream) -> TokenStream {
         /// consumed.
         fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Pin<Box<dyn Future<Output = Result<(#(#reader_typs)*), GetHandleError<Self::K>>> + Send>>
         where
-            T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+            T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
             T::Value: AsState,
             F: 'static + Fn(T::Value) -> (#(#state_typs)*) + Send,
             #(#state_typ_cons)*;
@@ -1819,7 +1783,7 @@ pub fn split_reader_impl(input: TokenStream) -> TokenStream {
     quote!{
         fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Pin<Box<dyn Future<Output = Result<(#(#reader_typs)*), GetHandleError<Self::K>>> + Send>>
         where
-            T: 'static + Clone + Debug + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Send + Sync,
+            T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
             T::Value: AsState,
             F: 'static + Fn(T::Value) -> (#(#state_typs)*) + Send,
             #(#state_typ_cons)*
@@ -1869,7 +1833,7 @@ pub fn watch_group_sm(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<K> + IsHidden + IsRecord + KvAssoc + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<K> + StateTag + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
@@ -2054,7 +2018,7 @@ pub fn watch_group_decl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + StateTag + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
@@ -2114,7 +2078,7 @@ pub fn watch_group_impl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + IsRecord + KvAssoc + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + StateTag + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
@@ -2177,7 +2141,7 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<K> + IsHidden + IsRecord + KvAssoc + PartialEq + Send + Sync + TryFrom<K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<K> + StateTag + PartialEq + Send + Sync + TryFrom<K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
@@ -2332,7 +2296,7 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
             let id = self.0.clone();
             let (tx, _) = tokio::sync::broadcast::channel(capacity);
             let tx_c = tx.clone();
-            let mut reader = Reader::new(capacity, tx, Arc::pin(|| Box::pin(async move { Default::default() })));
+            let mut reader = Reader::new(capacity, tx, Arc::pin(|| Box::pin(async move { State::unset() })));
             reader.set_upstreams_all(upstreams);
             reader.defer_start(move |liveness| {
                 if liveness.is_closed() {
@@ -2387,7 +2351,7 @@ pub fn merge_group_decl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + IsRecord + KvAssoc + PartialEq + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + StateTag + PartialEq + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })
@@ -2447,7 +2411,7 @@ pub fn merge_group_impl(input: TokenStream) -> TokenStream {
         .map(|i| {
             let typ = format_ident!("T{}", i);
             quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + IsHidden + IsRecord + KvAssoc + PartialEq + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
+                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + StateTag + PartialEq + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
                 #typ::Value: AsState,
             }
         })

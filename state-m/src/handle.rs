@@ -1,6 +1,6 @@
 use crate::{
-    AsState, IsHidden, IsRecord, KvAssoc,
-    barrier::AsPassCheck,
+    AsState, StateTag,
+    barrier::{AsPassCheck, wait_open},
     inner::Liveness,
     reader::Reader,
     source::Source,
@@ -41,12 +41,12 @@ impl_downcast!(AsHandle);
 #[derive(Clone, Debug)]
 pub(crate) struct ArcHandle<T>(pub Arc<Handle<T>>)
 where
-    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
+    T: Clone + Debug + StateTag,
     T::Value: AsState;
 
 impl<T> Deref for ArcHandle<T>
 where
-    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
+    T: Clone + Debug + StateTag,
     T::Value: AsState,
 {
     type Target = Handle<T>;
@@ -58,7 +58,7 @@ where
 
 impl<T> ArcHandle<T>
 where
-    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
+    T: Clone + Debug + StateTag,
     T::Value: AsState,
 {
     /// Weak handle used by deferred bridges, so they do not keep a dropped
@@ -74,7 +74,7 @@ where
 
 impl<T> AsHandle for ArcHandle<T>
 where
-    T: 'static + Clone + Debug + IsHidden + IsRecord + KvAssoc + Send + Sync,
+    T: 'static + Clone + Debug + StateTag + Send + Sync,
     T::Value: AsState,
 {
     fn debug_state(&self) -> DebugStateH {
@@ -98,7 +98,7 @@ where
 #[derive(Debug)]
 pub(crate) struct Handle<T>
 where
-    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
+    T: Clone + Debug + StateTag,
     T::Value: AsState,
 {
     sm_id: String,
@@ -113,7 +113,7 @@ where
 
 impl<T> Drop for Handle<T>
 where
-    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
+    T: Clone + Debug + StateTag,
     T::Value: AsState,
 {
     fn drop(&mut self) {
@@ -130,7 +130,7 @@ where
 
 impl<T> Handle<T>
 where
-    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
+    T: Clone + Debug + StateTag,
     T::Value: AsState,
 {
     fn recver(&self) -> Receiver<StateEvent<T::Value>> {
@@ -170,12 +170,13 @@ where
                         if T::RECORD {
                             tracing::debug!("{sm_id} | {tag:?} | wait pass_check -- {check:?}");
                         }
-                        check.notified().await;
+                        wait_open(check.as_ref()).await;
                     }
                 }
                 let res = {
                     let mut guard = source.cache_w.write().unwrap();
-                    let v_old = guard.clone();
+                    let old_state = guard.clone();
+                    let v_old = old_state.value.clone();
                     let v = f(v_old.clone());
                     if let Some(v_cmp) = to_cmp
                         && v_cmp != v_old
@@ -187,31 +188,31 @@ where
                         ));
                     }
                     if is_touch || v_old != v {
-                        let (event, wait_rx) = {
-                            let state = State {
-                                value: v.clone(),
-                                timestamp: Utc::now(),
-                            };
-                            if wait_arrival {
-                                let (tx, rx): (mpsc::Sender<()>, mpsc::Receiver<()>) =
-                                    mpsc::channel(1);
-                                let event = StateEvent {
-                                    state,
+                        let state = State {
+                            value: v,
+                            timestamp: Utc::now(),
+                        };
+                        let (event, wait_rx) = if wait_arrival {
+                            let (tx, rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel(1);
+                            (
+                                StateEvent {
+                                    state: state.clone(),
                                     is_touch,
                                     close_handle: Some(tx),
-                                };
-                                (event, Some(rx))
-                            } else {
-                                let event = StateEvent {
-                                    state,
+                                },
+                                Some(rx),
+                            )
+                        } else {
+                            (
+                                StateEvent {
+                                    state: state.clone(),
                                     is_touch,
                                     close_handle: None,
-                                };
-                                (event, None)
-                            }
+                                },
+                                None,
+                            )
                         };
-                        let state = event.state.clone();
-                        *guard = v;
+                        *guard = state.clone();
                         match source.sender.send(event) {
                             Ok(recver_count) => {
                                 if T::RECORD {
@@ -222,7 +223,7 @@ where
                                 (state, wait_rx)
                             }
                             Err(e) => {
-                                *guard = v_old;
+                                *guard = old_state;
                                 return Err(e.into());
                             }
                         }
@@ -247,7 +248,7 @@ where
 
 impl<T> Handle<T>
 where
-    T: Clone + Debug + IsHidden + IsRecord + KvAssoc,
+    T: Clone + Debug + StateTag,
     T::Value: AsState,
 {
     pub fn is_source(&self) -> bool {
@@ -398,7 +399,7 @@ where
 
 impl<T> Handle<T>
 where
-    T: 'static + Clone + Debug + IsHidden + IsRecord + KvAssoc + Send,
+    T: 'static + Clone + Debug + StateTag + Send,
     T::Value: AsState,
 {
     pub async fn init(&self) {
@@ -412,7 +413,7 @@ where
         let mut recver = self.recver();
         match self.inner {
             HandleI::Reader(ref reader) => {
-                *cache_r.write().unwrap() = State::new(reader.get_ini.as_ref()().await);
+                *cache_r.write().unwrap() = reader.get_ini.as_ref()().await;
             }
             _ => {}
         }
@@ -437,13 +438,20 @@ where
                             Ok(event) => {
                                 let s_old = { cache_r.read().unwrap().clone() };
                                 let s_new = event.state.clone();
-                                if event.is_touch || s_new.value != s_old.value {
+                                // The initial value was read from the latest
+                                // upstream state; queued events older than it
+                                // must not overwrite it and cause a rollback.
+                                if !is_source && s_new.timestamp < s_old.timestamp {
+                                    tracing::trace!(
+                                        "{sm_id} | {tag:?} | skip stale -- {s_new:?}"
+                                    );
+                                } else if event.is_touch || s_new.value != s_old.value {
                                     for check in pass_checks.iter() {
                                         if !check.is_open() {
                                             if T::RECORD {
                                                 tracing::debug!("{sm_id} | {tag:?} | wait pass_check -- {check:?}");
                                             }
-                                            check.notified().await;
+                                            wait_open(check.as_ref()).await;
                                         }
                                     }
                                     if !is_source && T::RECORD {
@@ -485,4 +493,103 @@ where
     SendError(#[from] SendError<StateEvent<S>>),
     #[error(transparent)]
     RecvError(#[from] RecvError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        StateTag,
+        reader::{GetIni, Reader},
+    };
+    use chrono::{DateTime, Utc};
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, oneshot};
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct TestTag;
+
+    impl StateTag for TestTag {
+        type Value = String;
+        const HIDDEN: bool = false;
+        const RECORD: bool = false;
+    }
+
+    /// init() reads the latest upstream state as its initial value; events
+    /// queued while get_ini was awaiting can be older than that state and must
+    /// not roll the cache back.
+    #[tokio::test]
+    async fn init_skips_stale_queued_events() {
+        let (tx, _rx) = tokio::sync::broadcast::channel::<StateEvent<String>>(10);
+        let tx_send = tx.clone();
+
+        let old_ts = DateTime::<Utc>::from_timestamp(1_000, 0).unwrap();
+        let latest_ts = DateTime::<Utc>::from_timestamp(2_000, 0).unwrap();
+        let new_ts = DateTime::<Utc>::from_timestamp(3_000, 0).unwrap();
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let gate = Arc::new(Mutex::new(Some(gate_rx)));
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let get_ini: GetIni<String> = Arc::pin(move || {
+            let gate = gate.clone();
+            let entered = entered.clone();
+            Box::pin(async move {
+                if let Some(tx) = entered.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = gate.lock().await.take() {
+                    let _ = rx.await;
+                }
+                State {
+                    value: "latest".to_string(),
+                    timestamp: latest_ts,
+                }
+            })
+        });
+        let reader: Reader<String> = Reader::from_parts(10, tx, Default::default(), get_ini);
+        let handle = Arc::new(Handle::from_reader("test".into(), TestTag, reader));
+        let cache = handle.cache_r();
+
+        let h = handle.clone();
+        let init_task = tokio::spawn(async move { h.init().await });
+        // Wait until init() has subscribed and is blocked inside get_ini.
+        entered_rx.await.unwrap();
+
+        tx_send
+            .send(StateEvent {
+                state: State {
+                    value: "old".to_string(),
+                    timestamp: old_ts,
+                },
+                is_touch: false,
+                close_handle: None,
+            })
+            .unwrap();
+        gate_tx.send(()).unwrap();
+        init_task.await.unwrap();
+
+        assert_eq!("latest", cache.read().unwrap().value);
+        assert_eq!(latest_ts, cache.read().unwrap().timestamp);
+
+        // Let the init loop drain the queued stale event.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!("latest", cache.read().unwrap().value);
+        assert_eq!(latest_ts, cache.read().unwrap().timestamp);
+
+        // A newer event is still applied.
+        tx_send
+            .send(StateEvent {
+                state: State {
+                    value: "new".to_string(),
+                    timestamp: new_ts,
+                },
+                is_touch: false,
+                close_handle: None,
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!("new", cache.read().unwrap().value);
+        assert_eq!(new_ts, cache.read().unwrap().timestamp);
+    }
 }

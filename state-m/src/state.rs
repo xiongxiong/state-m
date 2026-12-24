@@ -48,6 +48,22 @@ where
     }
 }
 
+impl<S> State<S>
+where
+    S: Default + PartialEq,
+{
+    /// Placeholder for a reader that has no upstream state yet.
+    ///
+    /// The timestamp is the minimum possible value so any real event is
+    /// considered newer when the handle decides whether to skip stale events.
+    pub(crate) fn unset() -> Self {
+        Self {
+            value: S::default(),
+            timestamp: DateTime::<Utc>::MIN_UTC,
+        }
+    }
+}
+
 /// State change event.
 /// * `state` - state associated with event.
 #[derive(Clone, Derivative)]

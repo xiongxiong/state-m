@@ -11,7 +11,7 @@ where
     S: AsState,
 {
     pub(crate) inner: Inner<S>,
-    pub(crate) cache_w: Arc<RwLock<S>>,
+    pub(crate) cache_w: Arc<RwLock<State<S>>>,
     pub(crate) cache_r: Arc<RwLock<State<S>>>,
 }
 
