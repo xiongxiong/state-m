@@ -1,222 +1,322 @@
 # state-m
----
-## Summary
-The library implements convenient state distribution and management mechanisms, facilitating collaborative work between components.
 
-## Features
-* **Separation of concerns**, sources and readers of state changes hold different data structures.
-* **Duplicate filtering**, by default, duplicate states do not trigger state changes, you can 'touch' on a tag if you really want this.
-* **State transition**, supports type conversion of state.
-* **Stop the world (STW)**, supports stopping and resuming processing state change events at state-level.
-* **Merge events**, you can merge several state readers into one.
-* **Split event**, you can split one state reader into several.
-* **Timing control**, supports waiting for all readers to complete their work.
-* **Timestamp**, state change event have timestamp, you can know when it changed.
+Typed state distribution and management for async Rust components.
 
-## Usage
-- Define 'Tag' enum to distinguish different state handles(sources and readers), all handles must use different tag values.
-- Derive traits necessary: Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord.
-- Derive 'StateTag' trait. It can only be derived for enums; use a single-variant enum when a single tag type is needed.
-- Add 'state_tag' attribute to all variants of the 'Tag' enum, use 'assoc' (mandatory) to associate corresponding state type, use 'label' (optional) if you want human readable labels when debuging the state machine, use 'hidden' (optional) if you do not want the tag present in the debug_state of your state machine, use 'generics' (optional) to associate generic types with unit enums.
-- To be state, a type should implements these traits: Clone, Debug, Default, PartialEq.
+`state-m` separates who owns a piece of state from who reacts to it. A **source** owns a value and accepts updates; any number of **readers** receive synchronized copies with timestamps. Readers can be transformed, split, merged, grouped and watched, and sources can be paused with stop-the-world gates.
+
+Tags are not strings or integers: an enum variant becomes a tag type whose associated state type is checked at compile time. You cannot pass a `String` tag where an `usize` value is expected.
+
+## Highlights
+
+- **Typed tags** — one enum variant per handle; each variant declares its state value type. Wrong tag/value combinations fail to compile.
+- **Source/reader separation** — only sources mutate; readers are cheap clones with their own cache, channel and timestamp.
+- **Change semantics** — `alter`/`amend` emit only real changes; `force` and `touch` override deduplication.
+- **Reader algebra** — `derive`, `split_reader_2..10`, `merge_reader_2..10`, `influx_reader_2..10`, and per-tag-type group variants.
+- **Watchers** — `watch`, `watch_2..10`, `watch_group`, `watch_group_2..10`.
+- **Stop-the-world** — `Door`, `Barriers`, and custom `AsPassCheck` gates. `wait_open` is lost-wakeup safe.
+- **Lazy bridges and liveness** — conversion/merge/split tasks start on first consumption; `Reader::is_closed` reports dead producers and `add_reader` rejects them.
+- **Debuggability** — human-readable labels, `hidden`, `record`, and structured `debug_state()`.
+
+## Installation
+
+Requires Rust 2024 edition (Rust 1.85+) and a Tokio runtime for state mutation, reader registration and task spawning.
+
+```toml
+[dependencies]
+state-m = "1.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+anyhow = "1" # if you use watch callbacks
+```
+
+## Quick start
 
 ```rust
 use state_m::*;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, StateTag)]
-pub enum Tag<IdI, IdO>
-where
-    IdI: AsKey + StateTag,
-    IdO: AsKey + StateTag,
-{
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StateTag)]
+pub enum Tag {
     #[state_tag(assoc = String, label = format!("inner_{}", self.0))]
     Inner(usize),
-    #[state_tag(assoc = String, label = format!("outer_{}_{}", self.0, self.1))]
-    Outer(usize, usize),
-    #[state_tag(assoc = MyCusTyp), hidden = true]
-    OuterEx1,
-    #[state_tag(assoc = usize)]
-    OuterEx2(OuterEx2),
-    #[state_tag(assoc = IdI::Value, label = format!("route_i_{:?}", self.0))]
-    RouteI(IdI),
-    #[state_tag(assoc = IdO::Value, label = format!("route_o_{:?}", self.0))]
-    RouteO(IdO),
-    #[state_tag(generics = <IdI, IdO>, assoc = (IdI::Value, IdO::Value) label = format!("uni_route_i"))]
-    UniRouteI,
-    #[state_tag(generics = <IdI, IdO>, assoc = (IdI::Value, IdO::Value) label = format!("uni_route_o"))]
-    UniRouteO,
+    #[state_tag(assoc = String, label = "outer")]
+    Outer,
 }
-```
 
-- Implement 'HasStateMachine' trait for you data structure.
-- You can assign an id to your state machine, so that you can distinguish logs from different state machines which may have similar tags.
-
-```rust
 #[derive(Clone, Debug, Default)]
-pub struct Unit<IdI, IdO>
-where
-    IdI: AsKey + StateTag,
-    IdO: AsKey + StateTag,
-{
-    state_machine: StateMachine<Tag<IdI, IdO>>,
-}
-
-impl<IdI, IdO> Unit<IdI, IdO>
-where
-    IdI: AsKey + StateTag,
-    IdO: AsKey + StateTag,
-{
-    pub fn new(id: &str) -> Arc<Self> {
-        Arc::new(Self {
-            state_machine: StateMachine::<Tag<IdI, IdO>>::new(id),
-        })
-    }
+pub struct Unit {
+    state_machine: StateMachine<Tag>,
 }
 
 impl HasStateMachine for Unit {
     type K = Tag;
 
-    fn state_machine(&self) -> &StateMachine<Tag> {
+    fn state_machine(&self) -> &StateMachine<Self::K> {
         &self.state_machine
     }
 }
-```
 
-- Add state sources to your state machine.
-- Add door or barriers to support stopping the world.
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let producer = Unit::default();
+    producer.add_source(TagInner(0), 16, None).await?;
+    producer.alter(TagInner(0), "hello".into()).await?;
 
-```rust
-let unit = Unit::<IdI, IdO>::new("name_of_unit");
+    let consumer = Unit::default();
+    consumer
+        .add_reader(TagOuter, producer.reader(TagInner(0))?)
+        .await?;
+    assert_eq!("hello", consumer.value(TagOuter)?);
 
-// Not support stw.
-unit.add_source(TagInner(0), 10, None).await?;
+    producer.wait_alter(TagInner(0), "world".into()).await?;
+    assert_eq!("world", consumer.value(TagOuter)?);
 
-// Support stw by using a Door.
-let door = Arc::new(Door::new());
-unit
-    .add_source(TagInner(0), 10, Some(vec![Box::new(door.clone())]))
-    .await?;
-// Close or open the door at your need.
-door.close();
-door.open();
-
-// Support stw by using Barriers.
-let barriers = Arc::new(Barriers::new());
-unit
-    .add_source(TagInner(0), 10, Some(vec![Box::new(barriers.clone())]))
-    .await?;
-// Add barriers, when the counter of Barriers larger than zero, the state processing stopped, 
-// when a barrier is dropped, the counter of Barriers subtract one, when the counter
-// reaches zero, the state processing resumed. 
-let _barrier_1 = barriers.add_barrier();
-let _barrier_2 = barriers.add_barrier();
-```
-
-- Add state readers to your state machine, to respond state changes from outer.
-- If the origin state type is not what you need, you can extend the reader to convert the state type as you want.
-- The state type must implements these traits: Clone, Debug, Default, PartialEq.
-
-```rust
-let unit_b = Unit::<IdI, IdO>::new("name_of_unit");
-unit_b.add_reader(TagOuter, unit_a.reader(TagInner(0))?).await?;
-unit_b
-    .add_reader(
-        TagOuterEx1,
-        unit_a.reader(TagInner(0))?.derive())
-    .await?;
-unit_b
-    .add_reader(
-        TagOuterEx2,
-        unit_a
-            .reader(TagInner(0))?
-            .derive_by(|s| Box::pin(async move { s.len() })),)
-    .await?;
-```
-
-- Source state changes as you want, use 'wait_' version of methods if you want to wait for all the responders to finish the work.
-
-```rust
-for i in 0..10 {
-    unit.alter(TagInner(0), format!("{i}")).await?;
-    unit.wait_alter(TagInner(0), format!("[{i}]")).await?;
+    let _token = consumer
+        .watch(TagOuter, |(tag, change)| {
+            Box::pin(async move {
+                println!("{tag:?}: {:?}", change.cur().value);
+                Ok(())
+            })
+        })?;
+    Ok(())
 }
-for i in 0..10 {
-    unit.amend(TagInner(0), |v| format!("{v}_{}", i)).await?;
-    unit.wait_amend(TagInner(0), |v| format!("{v}_[{}]", i)).await?;
-}
-unit.touch(TagInner(0)).await?;
-unit.wait_touch(TagInner(0)).await?;
 ```
 
-- Remove state handle as needed
+What the derive generated:
+
+- the enum `Tag` is the key type stored in `StateMachine`;
+- each variant also produces a **tag struct** used by the API: `TagInner(usize)` and `TagOuter`;
+- `TagInner` carries `Value = String` and a `Debug` label; `TagOuter` is a unit struct.
+
+`StateMachine<Tag>` is cheap to clone and `Default` creates an empty machine.
+
+## Mental model
+
+| Concept | Meaning |
+|---|---|
+| `Tag` enum (`K`) | identity of handles; `Hash + Eq + Ord + Send + Sync` |
+| generated tag (`TagInner`, `TagOuter`) | the value you pass to APIs; its type carries `Value` |
+| source | owns the state; `add_source`, then `alter`/`amend`/`force`/`touch` |
+| reader | read-only stream of `State<Value>`; can be added to any machine |
+| handle | a source or reader registered under a tag in a machine |
+
+The derive creates, for each variant, a tag struct named `{Enum}{Variant}`. All handles in one state machine must use different tag values.
+
+A source is the only writer for its tag. Calling `alter`/`amend` through a reader handle returns `StateChangeError::StateReadOnly`.
+
+## Mutating state
+
+| Method | Emits when | Notes |
+|---|---|---|
+| `alter(tag, value)` | value differs from current | regular update |
+| `force(tag, value)` | always | emits even for an equal value |
+| `touch(tag)` | always | keeps the value, emits a `touch` event |
+| `amend(tag, f)` | result differs | update from the current value |
+| `cmp_alter(tag, value, expected)` | expected matches current, then value differs | mismatch returns `CompareFailure` |
+| `cmp_amend(tag, f, expected)` | expected matches current, then result differs | same comparison rule |
+| `wait_*` variants | same as above | additionally wait for delivery, see below |
+
+Deduplication compares `PartialEq` on the value. `touch` and `force` are the escape hatches: watchers receive them as `StateChange::Change` where the current and old values may be equal.
+
+Every state carries a timestamp:
 
 ```rust
-unit_b.del_handle(&TagOuter);
+let state: State<String> = producer.state(TagInner(0))?;
+println!("{} @ {}", state.value, state.timestamp);
 ```
 
-- Watch state changes from several handles (source or reader), process them in queue without lock.
+Reading APIs: `value(tag)`, `state(tag)`, `reader(tag)`, `debug_state()`, `keys()`, `tags::<T>()`, `has_handle`, `count_handles`, `is_source`, `del_handle`.
+
+## Watching
 
 ```rust
-unit_b
-    .watch(TagOuter(0), move |_, _| {
-        let counter_cc = counter_c.clone();
+let token = consumer
+    .watch(TagOuter, |(tag, change)| {
         Box::pin(async move {
-            counter_cc.fetch_add(1, Ordering::AcqRel);
+            // old() == cur() for touch events.
+            println!(
+                "{tag:?}: {:?} -> {:?}",
+                change.old().value,
+                change.cur().value
+            );
             Ok(())
         })
-    })
-    .await?;
-unit_b
-    .watch_2(TagOuter(0), TagOuter(1), |sc_0, sc_1, tag| {
-        Box::pin(async move {
-            tracing::info!("sc_0 -- {sc_0:?}, sc_1 -- {sc_1:?}, tag -- {tag:?}");
-            anyhow::Ok(())
-        })
-    })
-    .await?;
+    })?;
+
+token.cancel(); // stop the watcher
 ```
 
-- Merge several readers into one.
+- `watch(tag, f)` watches one tag.
+- `watch_2..watch_10(tag0, tag1, ..., f)` watches up to ten heterogeneous tags; the callback receives each tag with its `StateChange` (`UnChange` for tags that did not emit).
+- `watch_group::<T, _>(f)` watches **all tags of type `T`**; the callback receives `Vec<(T, StateChange<T::Value>)>`, again with `UnChange` for unchanged members.
+- `watch_group_2..10(f)` does the same for up to ten tag types at once.
+- Callback errors are logged and do not propagate to the producer.
+
+## Reader algebra
+
+### Transform
 
 ```rust
-let reader_2 = unit_b
-    .merge_reader_2(TagOuter(0), TagOuter(1), 10, |a, b| State {
-        value: format!("merged [{}] and [{}]", a.value, b.value),
-        timestamp: Utc::now(),
-    })
+let len = producer
+    .reader(TagInner(0))?
+    .derive_by(|s: String| s.len());
+let len_async = producer
+    .reader(TagInner(0))?
+    .derive_by_async(|s: String| async move { s.len() });
+```
+
+`derive::<U>()` uses `U: From<S>`.
+
+### Split
+
+```rust
+let (upper, lower) = producer
+    .split_reader_2(TagInner(0), |s: String| (s.to_uppercase(), s.to_lowercase()))?;
+// Add each output under a tag whose Value matches String.
+consumer.add_reader(TagOuter, upper).await?;
+```
+
+`split_reader_2..10(tag, f)` turns one event into 2..10 readers. The output capacity is inherited from the input handle.
+
+### Merge and influx
+
+```rust
+// Merge the latest values of several handles in the same machine.
+let merged = producer
+    .merge_reader_2(TagInner(0), TagInner(1), 16, |a: String, b: String| {
+        format!("{a}/{b}")
+    })?;
+
+// Influx events from independent readers (possibly from other machines).
+let influx = influx_reader_2(
+    producer.reader(TagInner(0))?.derive_by(|s: String| s.len()),
+    producer.reader(TagInner(1))?.derive_by(|s: String| s.len()),
+    16,
+);
+```
+
+- `merge_reader_2..10` takes **tags** in one machine, reads their latest states, and computes a new value.
+- `influx_reader_2..10` takes **readers** and forwards their events without a combiner.
+- `merge_group::<T, _, _>(capacity, f)` merges all handles of one tag type; the callback receives `Vec<(T, T::Value)>`.
+- `merge_group_2..10(capacity, f)` merges several tag types, with one group vector per type.
+- `StateMachine::influx_group::<T>(capacity)` forwards events of every handle of one tag type.
+- `influx_group(Vec<Reader<T>>, capacity)` merges a collection of readers into one.
+- `watch_group` completes the group family for callbacks.
+
+All arity-suffixed operators exist for `2..=10`.
+
+### Choosing an operator
+
+| Need | Operator |
+|---|---|
+| change value type | `derive_by` / `derive_by_async` |
+| one event, several outputs | `split_reader_2..10` |
+| latest values of several tags | `merge_reader_2..10` |
+| latest values of every tag of one type | `merge_group` |
+| combine events from independent readers | `influx_reader_2..10` / `influx_group` |
+| callback on one tag | `watch` |
+| callback on several tags | `watch_2..10` |
+| callback on every tag of one type | `watch_group` |
+
+## Stop-the-world gates
+
+A `pass_check` is applied before a source commits a change, and again when readers consume it. A closed gate pauses the source and its readers.
+
+### Door (binary gate)
+
+```rust
+use state_m::*;
+use std::sync::Arc;
+
+let producer = Unit::default();
+let door = Arc::new(Door::new());
+producer
+    .add_source(TagInner(0), 16, Some(vec![door.clone()]))
+    .await?;
+
+door.close();
+
+// This update and deliveries are paused until the door opens.
+let open_door = door.clone();
+tokio::spawn(async move {
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    open_door.open();
+});
+producer.wait_alter(TagInner(0), "released".into()).await?;
+```
+
+`Door::close()` blocks; `Door::open()` releases all waiters.
+
+### Barriers (hold until every guard is dropped)
+
+```rust
+let barriers = Arc::new(Barriers::new());
+producer
+    .add_source(TagInner(0), 16, Some(vec![barriers.clone()]))
+    .await?;
+
+let guard = barriers.add_barrier().unwrap();
+// ... state stays paused ...
+drop(guard); // the last guard opens the gate
+```
+
+- `Barriers::new()` is open when no guard exists.
+- `add_barrier()` returns `Some(guard)`; hold the guard for as long as state must stay blocked.
+
+### Custom gates
+
+`Door` and `Barriers` implement `AsPassCheck`:
+
+```rust
+pub trait AsPassCheck: Debug {
+    fn is_open(&self) -> bool;
+    fn notified(&self) -> tokio::sync::futures::Notified<'_>;
+}
+```
+
+If you write your own wait loop, register the notification **before** checking the state, or use the provided helper:
+
+```rust
+use std::sync::Arc;
+
+let gate: Arc<dyn AsPassCheck + Send + Sync> = Arc::new(my_gate);
+wait_open(gate.as_ref()).await;
+producer
+    .add_source(TagInner(0), 16, Some(vec![gate]))
     .await?;
 ```
 
-- Merge group of readers into one.
+`wait_open` uses `Notified::enable()` and re-checks the state, avoiding the classic lost-wakeup race. Do not implement `is_open()`-then-`notified().await` manually.
 
-```rust
-let reader = unit_a
-    .merge_group::<TagInner, _, _>(10, |states| {
-        states
-            .iter()
-            .fold("".into(), |init, item| format!("{init}, {}", item.1))
-    })
-    .await?;
-unit_a.add_reader(TagOuter(0, 0), reader).await?;
-```
+## Semantics and guarantees
 
-- Split one reader into several readers.
+- **Sync vs async**: `derive*`, `split_reader_*`, `merge_reader_*`, `influx_reader_*`, `merge_group*`, `influx_group` and watcher registration return `Result` directly. `add_source`, `add_reader`, state mutations (`alter`, `amend`, `force`, `touch`, `cmp_*`) and all `wait_*` variants remain `async`. Watcher registration spawns immediately and needs an active runtime; lazy reader constructors do not spawn until consumed.
+- **Delivery**: each reader has a broadcast channel with its own capacity. Slow readers that lag skip messages (with a `Lagged` warning) and continue from a later state.
+- **Timestamps**: `State::timestamp` is created with the change. At reader initialization, events queued before the latest upstream state are skipped by timestamp, so the cache never rolls back through stale events.
+- **Lazy startup**: readers returned by `derive*`, `split_reader_*`, `merge_reader_*`, `influx_reader_*`, `merge_group*` start their bridge on first consumption (for example `add_reader`). Events emitted before that are not replayed. Derived readers compute their initial value from the current upstream state; aggregating readers keep `Default` until their first event.
+- **Liveness**: `Reader::is_closed()` reports a terminated producer or upstream. Single-input and multi-input bridges that stop on first input loss use "any upstream closed"; aggregating bridges use "all upstreams closed". `add_reader` rejects closed readers with `AddHandleError::ChannelClosed`.
+- **Waits**: `wait_*` waits until the event has been delivered to every reader currently subscribed to the source, including lazy chains. It does **not** wait for watch callbacks to finish. There is no timeout; wrap it in `tokio::time::timeout` or `tokio::select!` when needed.
+- **Gates + waits**: do not hold a gate guard while calling `wait_*` on readers that depend on that gate; both sides will block. This is the intended stop-the-world behavior, but it can deadlock a naive caller.
+- **Cloning**: state values are cloned to every subscriber. Values should be cheap to clone (`Arc`, small structs) for hot paths.
 
-```rust
-let (reader_1, reader_2) = unit_b
-    .split_reader_2(TagOuter(0), |ref v| (format!("NEW_{}", v), v.len()))
-    .await?;
-```
+## Errors
 
-- Debug the state machine as required.
+| Error | Variants |
+|---|---|
+| `GetHandleError` | `HandleNotExist`, `TypeNotMatch` |
+| `AddHandleError` | `AlreadyExist`, `ChannelClosed` |
+| `StateChangeError<T, K>` | wraps `GetHandleError` and the handle error: `StateReadOnly`, `CompareFailure`, send/receive errors |
+| `TagUsageError` | `DuplicatedTags`, nested `GetHandleError` |
+| `TagGroupUsageError` | `DuplicatedTagTyps`, `NoTagOfTyp`, nested `TagUsageError` |
 
-```rust
-tracing::info!("state_machine: unit_b\n{:?}", unit_b.state_machine);
-```
+## Requirements and limitations
 
-```bash
-2026-07-17T14:21:52.899915Z  INFO test::tests: state_machine: unit_b
-from outer           | 2026-07-17 14:21:52.899773965 UTC | "A_9"
-TagOuterEx2          | 2026-07-17 14:21:52.898533334 UTC | 3
-from outer           | 2026-07-17 14:21:52.899773965 UTC | "NEW_A_9"
-```
+- `StateTag` is derived for **enums only**. A single tag type is a single-variant enum.
+- Every variant needs `#[state_tag(assoc = ...)]`; `assoc` is mandatory. `label`, `hidden`, `record`, `generics` are optional.
+- Tag structs are generated as `{Enum}{Variant}` with public fields; the enum itself derives `Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord`.
+- State types must satisfy `AsState` (`'static + Clone + Debug + Default + PartialEq + Send + Sync`).
+- Capacity must be greater than zero (`tokio::sync::broadcast` panics otherwise). `derive*` inherits the upstream capacity, `split_reader_*` inherits the input handle capacity, and merge/influx/group constructors take an explicit capacity.
+- The machine is a typed state registry, not an FSM: it does not model transitions or guards. Use it to distribute state, not to encode a statechart.
+- Async APIs and lazy bridges require a Tokio runtime.
+
+## License
+
+MIT.

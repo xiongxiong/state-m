@@ -1,6 +1,6 @@
 [package]
 name = "state-m"
-version = "0.9.8"
+version = "1.0.0"
 edition = "2024"
 description = "The library implements convenient state distribution and management mechanisms, facilitating collaborative work between components."
 repository = "https://github.com/xiongxiong/state-m"
@@ -16,7 +16,7 @@ dashmap = "6.2"
 derivative = "2.2"
 downcast-rs = "2.0"
 itertools = "0.15"
-state-m-macro = "0.2"
+state-m-macro = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.52", features = ["macros", "rt", "sync"] }
 tokio-stream = { version = "0.1", features = ["sync"]}

@@ -1011,7 +1011,7 @@ pub fn watch_sm(input: TokenStream) -> TokenStream {
         .collect();
     let get_q_method = move |m_name: Ident| {
         quote! {
-            pub async fn #m_name<#(#tag_typs)*, F>(&self, #(#tag_params)*, func: F) -> Result<CancellationToken, TagUsageError<K>>
+            pub fn #m_name<#(#tag_typs)*, F>(&self, #(#tag_params)*, func: F) -> Result<CancellationToken, TagUsageError<K>>
             where
                 #(#tag_typ_cons)*
                 F: 'static
@@ -1096,7 +1096,7 @@ pub fn watch_decl(input: TokenStream) -> TokenStream {
         .collect();
     let get_q_method = |m_name: Ident| {
         quote! {
-            fn #m_name<#(#tag_typs)*, F>(&self, #(#tag_params)*, func: F) -> Pin<Box<dyn Future<Output = Result<CancellationToken, TagUsageError<Self::K>>> + Send>>
+            fn #m_name<#(#tag_typs)*, F>(&self, #(#tag_params)*, func: F) -> Result<CancellationToken, TagUsageError<Self::K>>
             where
                 #(#tag_typ_cons)*
                 F: 'static
@@ -1169,7 +1169,7 @@ pub fn watch_impl(input: TokenStream) -> TokenStream {
     .collect();
     let get_q_method = move |m_name: Ident| {
         quote! {
-            fn #m_name<#(#tag_typs)*, F>(&self, #(#tag_params)*, func: F) -> Pin<Box<dyn Future<Output = Result<CancellationToken, TagUsageError<Self::K>>> + Send>>
+            fn #m_name<#(#tag_typs)*, F>(&self, #(#tag_params)*, func: F) -> Result<CancellationToken, TagUsageError<Self::K>>
             where
                 #(#tag_typ_cons)*
                 F: 'static
@@ -1178,10 +1178,7 @@ pub fn watch_impl(input: TokenStream) -> TokenStream {
                     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
                     + Send,
             {
-                let sm = self.state_machine().clone();
-                Box::pin(async move {
-                    sm.#m_name(#(#params)*, func).await
-                })
+                self.state_machine().#m_name(#(#params)*, func)
             }
         }
     };
@@ -1353,7 +1350,7 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
         /// Merge multiple state readers into one.
         ///
         /// The bridge task starts when the returned reader is first consumed.
-        pub async fn #method_name<#(#tag_typs)*, S, F>(&self, #(#tag_params)*, capacity: usize, func: F) -> Result<Reader<S>, TagUsageError<K>>
+        pub fn #method_name<#(#tag_typs)*, S, F>(&self, #(#tag_params)*, capacity: usize, func: F) -> Result<Reader<S>, TagUsageError<K>>
         where
             #(#tag_typ_cons)*
             S: AsState,
@@ -1440,7 +1437,7 @@ pub fn merge_reader_decl(input: TokenStream) -> TokenStream {
         /// Merge multiple state readers into one.
         ///
         /// The bridge task starts when the returned reader is first consumed.
-        fn #method_name<#(#tag_typs)*, S, F>(&self, #(#tag_params)*, capacity: usize, func: F) -> Pin<Box<dyn Future<Output = Result<Reader<S>, TagUsageError<Self::K>>> + Send>>
+        fn #method_name<#(#tag_typs)*, S, F>(&self, #(#tag_params)*, capacity: usize, func: F) -> Result<Reader<S>, TagUsageError<Self::K>>
         where
             #(#tag_typ_cons)*
             S: AsState,
@@ -1503,16 +1500,13 @@ pub fn merge_reader_impl(input: TokenStream) -> TokenStream {
     )
     .collect();
     quote! {
-        fn #method_name<#(#tag_typs)*, S, F>(&self, #(#tag_params)*, capacity: usize, func: F) -> Pin<Box<dyn Future<Output = Result<Reader<S>, TagUsageError<Self::K>>> + Send>>
+        fn #method_name<#(#tag_typs)*, S, F>(&self, #(#tag_params)*, capacity: usize, func: F) -> Result<Reader<S>, TagUsageError<Self::K>>
         where
             #(#tag_typ_cons)*
             S: AsState,
             F: 'static + Fn(#(#fn_params_typ)*) -> S + Send,
             {
-                let sm = self.state_machine().clone();
-                Box::pin(async move {
-                    sm.#method_name(#(#tag_names)*, capacity, func).await
-                })
+                self.state_machine().#method_name(#(#tag_names)*, capacity, func)
             }
     }.into()
 }
@@ -1614,7 +1608,7 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
         ///
         /// The bridge task starts when one of the returned readers is first
         /// consumed.
-        pub async fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Result<(#(#reader_typs)*), GetHandleError<K>>
+        pub fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Result<(#(#reader_typs)*), GetHandleError<K>>
         where
             T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
             T::Value: AsState,
@@ -1705,7 +1699,7 @@ pub fn split_reader_decl(input: TokenStream) -> TokenStream {
         ///
         /// The bridge task starts when one of the returned readers is first
         /// consumed.
-        fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Pin<Box<dyn Future<Output = Result<(#(#reader_typs)*), GetHandleError<Self::K>>> + Send>>
+        fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Result<(#(#reader_typs)*), GetHandleError<Self::K>>
         where
             T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
             T::Value: AsState,
@@ -1747,17 +1741,14 @@ pub fn split_reader_impl(input: TokenStream) -> TokenStream {
         })
         .collect();
     quote!{
-        fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Pin<Box<dyn Future<Output = Result<(#(#reader_typs)*), GetHandleError<Self::K>>> + Send>>
+        fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Result<(#(#reader_typs)*), GetHandleError<Self::K>>
         where
             T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
             T::Value: AsState,
             F: 'static + Fn(T::Value) -> (#(#state_typs)*) + Send,
             #(#state_typ_cons)*
         {
-            let sm = self.state_machine().clone();
-            Box::pin(async move {
-                sm.#method_name(tag, func).await
-            })
+            self.state_machine().#method_name(tag, func)
         }
     }.into()
 }
@@ -1919,7 +1910,7 @@ pub fn watch_group_sm(input: TokenStream) -> TokenStream {
         }
     });
     quote! {
-        pub async fn #method_name<#(#tag_typs)*, F>(&self, func: F) -> Result<CancellationToken, TagGroupUsageError<K>>
+        pub fn #method_name<#(#tag_typs)*, F>(&self, func: F) -> Result<CancellationToken, TagGroupUsageError<K>>
         where
             #(#key_typ_cons)*
             #(#tag_typ_cons)*
@@ -2002,7 +1993,7 @@ pub fn watch_group_decl(input: TokenStream) -> TokenStream {
     quote! {
         /// Watch states of tags in the dimension of tag type.
         /// * `func` - how to respond to state change events of tags of the same tag type.
-        fn #method_name<#(#tag_typs)*, F>(&self, func: F) -> Pin<Box<dyn Future<Output = Result<CancellationToken, TagGroupUsageError<Self::K>>> + Send>>
+        fn #method_name<#(#tag_typs)*, F>(&self, func: F) -> Result<CancellationToken, TagGroupUsageError<Self::K>>
         where
             #(#key_typ_cons)*
             #(#tag_typ_cons)*
@@ -2060,7 +2051,7 @@ pub fn watch_group_impl(input: TokenStream) -> TokenStream {
     )
     .collect();
     quote! {
-        fn #method_name<#(#tag_typs)*, F>(&self, func: F) -> Pin<Box<dyn Future<Output = Result<CancellationToken, TagGroupUsageError<Self::K>>> + Send>>
+        fn #method_name<#(#tag_typs)*, F>(&self, func: F) -> Result<CancellationToken, TagGroupUsageError<Self::K>>
         where
             #(#key_typ_cons)*
             #(#tag_typ_cons)*
@@ -2070,10 +2061,7 @@ pub fn watch_group_impl(input: TokenStream) -> TokenStream {
                 ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
                 + Send,
         {
-            let sm = self.state_machine().clone();
-            Box::pin(async move {
-                sm.#method_name::<#(#tag_typs)*, _>(func).await
-            })
+            self.state_machine().#method_name::<#(#tag_typs)*, _>(func)
         }
     }
     .into()
@@ -2245,7 +2233,7 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
         ///
         /// The bridge task starts when the returned reader is first consumed.
         /// Events emitted before that are not replayed.
-        pub async fn #method_name<#(#tag_typs)*, S, F>(&self, capacity: usize, func: F) -> Result<Reader<S>, TagGroupUsageError<K>>
+        pub fn #method_name<#(#tag_typs)*, S, F>(&self, capacity: usize, func: F) -> Result<Reader<S>, TagGroupUsageError<K>>
         where
             #(#key_typ_cons)*
             #(#tag_typ_cons)*
@@ -2338,7 +2326,7 @@ pub fn merge_group_decl(input: TokenStream) -> TokenStream {
         /// The bridge task starts when the returned reader is first consumed.
         /// * `capacity` - the capacity of new state channel.
         /// * `func` - how to merge states of tags of the same tag type.
-        fn #method_name<#(#tag_typs)*, S, F>(&self, capacity: usize, func: F) -> Pin<Box<dyn Future<Output = Result<Reader<S>, TagGroupUsageError<Self::K>>> + Send>>
+        fn #method_name<#(#tag_typs)*, S, F>(&self, capacity: usize, func: F) -> Result<Reader<S>, TagGroupUsageError<Self::K>>
         where
             #(#key_typ_cons)*
             #(#tag_typ_cons)*
@@ -2393,17 +2381,14 @@ pub fn merge_group_impl(input: TokenStream) -> TokenStream {
     )
     .collect();
     quote! {
-        fn #method_name<#(#tag_typs)*, S, F>(&self, capacity: usize, func: F) -> Pin<Box<dyn Future<Output = Result<Reader<S>, TagGroupUsageError<Self::K>>> + Send>>
+        fn #method_name<#(#tag_typs)*, S, F>(&self, capacity: usize, func: F) -> Result<Reader<S>, TagGroupUsageError<Self::K>>
         where
             #(#key_typ_cons)*
             #(#tag_typ_cons)*
             S: AsState,
             F: 'static + Fn(#(#func_arg_typs)*) -> S + Send
         {
-            let sm = self.state_machine().clone();
-            Box::pin(async move {
-                sm.#method_name(capacity, func).await
-            })
+            self.state_machine().#method_name(capacity, func)
         }
     }
     .into()

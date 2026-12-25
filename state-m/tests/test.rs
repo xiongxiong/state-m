@@ -323,25 +323,21 @@ mod tests {
         let count_b = Arc::new(AtomicUsize::new(0));
         let count_c = Arc::new(AtomicUsize::new(0));
         let count_b_c = count_b.clone();
-        unit_b
-            .watch(TagOuterEx2(OuterEx2::default()), move |_| {
-                let count = count_b_c.clone();
-                Box::pin(async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
+        unit_b.watch(TagOuterEx2(OuterEx2::default()), move |_| {
+            let count = count_b_c.clone();
+            Box::pin(async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
             })
-            .await?;
+        })?;
         let count_c_c = count_c.clone();
-        unit_c
-            .watch(TagOuterEx2(OuterEx2::default()), move |_| {
-                let count = count_c_c.clone();
-                Box::pin(async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                })
+        unit_c.watch(TagOuterEx2(OuterEx2::default()), move |_| {
+            let count = count_c_c.clone();
+            Box::pin(async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
             })
-            .await?;
+        })?;
 
         // Touch events are not deduplicated, so a second bridge would make
         // every watcher observe the event twice.
@@ -409,11 +405,9 @@ mod tests {
         let unit = Unit::<TagInner, TagInner>::new("A");
         unit.add_source(TagInner(0), 10, None).await?;
         unit.add_source(TagInner(1), 10, None).await?;
-        let merged = unit
-            .merge_reader_2(TagInner(0), TagInner(1), 10, |a, b| {
-                format!("[{a}] + [{b}]")
-            })
-            .await?;
+        let merged = unit.merge_reader_2(TagInner(0), TagInner(1), 10, |a, b| {
+            format!("[{a}] + [{b}]")
+        })?;
         let probe = merged.clone();
 
         // No consumer: the bridge must not start, so an event neither kills it
@@ -442,9 +436,8 @@ mod tests {
         let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
-        let merged = unit_a
-            .merge_reader_2(TagInner(0), TagInner(1), 10, |a, b| format!("{a}{b}"))
-            .await?;
+        let merged =
+            unit_a.merge_reader_2(TagInner(0), TagInner(1), 10, |a, b| format!("{a}{b}"))?;
         let probe = merged.clone();
         assert!(!probe.is_closed());
 
@@ -462,9 +455,8 @@ mod tests {
         init_tracing();
         let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
-        let (reader_new, reader_len) = unit_a
-            .split_reader_2(TagInner(0), |v: String| (format!("NEW_{v}"), v.len()))
-            .await?;
+        let (reader_new, reader_len) =
+            unit_a.split_reader_2(TagInner(0), |v: String| (format!("NEW_{v}"), v.len()))?;
         let probe = reader_new.clone();
         assert!(!probe.is_closed());
 
@@ -487,16 +479,13 @@ mod tests {
         let group = unit_a
             .merge_group::<TagInner, _, _>(10, |states: Vec<(TagInner, String)>| {
                 states[0].1.clone()
-            })
-            .await?;
-        let grouped = unit_a
-            .merge_group_2::<TagInner, TagOuter, String, _>(
-                10,
-                |a: Vec<(TagInner, String)>, b: Vec<(TagOuter, String)>| {
-                    format!("{}:{}", a[0].1, b[0].1)
-                },
-            )
-            .await?;
+            })?;
+        let grouped = unit_a.merge_group_2::<TagInner, TagOuter, String, _>(
+            10,
+            |a: Vec<(TagInner, String)>, b: Vec<(TagOuter, String)>| {
+                format!("{}:{}", a[0].1, b[0].1)
+            },
+        )?;
         let probe_group = group.clone();
         let probe_grouped = grouped.clone();
         assert!(!probe_group.is_closed());
@@ -543,15 +532,14 @@ mod tests {
         let unit = Unit::<TagInner, TagInner>::new("A");
         unit.add_source(TagInner(0), 10, None).await?;
         unit.add_source(TagInner(1), 10, None).await?;
-        let merged = unit
-            .merge_group::<TagInner, _, _>(10, |states: Vec<(TagInner, String)>| {
+        let merged =
+            unit.merge_group::<TagInner, _, _>(10, |states: Vec<(TagInner, String)>| {
                 states
                     .iter()
                     .map(|(_, v)| v.clone())
                     .collect::<Vec<_>>()
                     .join("+")
-            })
-            .await?;
+            })?;
         let probe = merged.clone();
 
         unit.wait_alter(TagInner(0), "hello".into()).await?;
@@ -572,14 +560,12 @@ mod tests {
         let unit = Unit::<TagInner, TagInner>::new("A");
         unit.add_source(TagInner(0), 10, None).await?;
         unit.add_source(TagOuter(0, 0), 10, None).await?;
-        let merged = unit
-            .merge_group_2::<TagInner, TagOuter, String, _>(
-                10,
-                |a: Vec<(TagInner, String)>, b: Vec<(TagOuter, String)>| {
-                    format!("{}:{}", a[0].1, b[0].1)
-                },
-            )
-            .await?;
+        let merged = unit.merge_group_2::<TagInner, TagOuter, String, _>(
+            10,
+            |a: Vec<(TagInner, String)>, b: Vec<(TagOuter, String)>| {
+                format!("{}:{}", a[0].1, b[0].1)
+            },
+        )?;
         let probe = merged.clone();
 
         unit.wait_alter(TagInner(0), "hello".into()).await?;
@@ -598,7 +584,7 @@ mod tests {
         init_tracing();
         let unit = Unit::<TagInner, TagInner>::new("A");
         unit.add_source(TagInner(0), 10, None).await?;
-        let merged = unit.influx_group::<TagInner>(10).await?;
+        let merged = unit.influx_group::<TagInner>(10)?;
         let probe = merged.clone();
 
         unit.wait_alter(TagInner(0), "hello".into()).await?;
@@ -678,9 +664,8 @@ mod tests {
         init_tracing();
         let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
-        let (reader_new, reader_len) = unit_a
-            .split_reader_2(TagInner(0), |v: String| (format!("NEW_{v}"), v.len()))
-            .await?;
+        let (reader_new, reader_len) =
+            unit_a.split_reader_2(TagInner(0), |v: String| (format!("NEW_{v}"), v.len()))?;
         let probe = reader_new.clone();
 
         unit_a.wait_alter(TagInner(0), "hello".into()).await?;
@@ -746,14 +731,12 @@ mod tests {
         unit_b
             .add_reader(TagOuter(0, 1), unit_a.reader(TagInner(1))?)
             .await?;
-        unit_b
-            .watch_2(TagOuter(0, 0), TagOuter(0, 1), |sc_0, sc_1| {
-                Box::pin(async move {
-                    tracing::info!("sc_0 -- {sc_0:?}, sc_1 -- {sc_1:?}");
-                    return Err(anyhow::anyhow!("error happened"));
-                })
+        unit_b.watch_2(TagOuter(0, 0), TagOuter(0, 1), |sc_0, sc_1| {
+            Box::pin(async move {
+                tracing::info!("sc_0 -- {sc_0:?}, sc_1 -- {sc_1:?}");
+                return Err(anyhow::anyhow!("error happened"));
             })
-            .await?;
+        })?;
         for i in 0..10 {
             unit_a.alter(TagInner(0), format!("A_{i}")).await?;
             unit_a.alter(TagInner(1), format!("B_{i}")).await?;
@@ -832,11 +815,9 @@ mod tests {
         unit_b
             .add_reader(TagOuter(0, 1), unit_a.reader(TagInner(1))?)
             .await?;
-        let reader_2 = unit_b
-            .merge_reader_2(TagOuter(0, 0), TagOuter(0, 1), 10, |a, b| {
-                format!("merged [{}] and [{}]", a, b)
-            })
-            .await?;
+        let reader_2 = unit_b.merge_reader_2(TagOuter(0, 0), TagOuter(0, 1), 10, |a, b| {
+            format!("merged [{}] and [{}]", a, b)
+        })?;
         unit_b.add_reader(TagOuter(0, 2), reader_2).await?;
         for i in 0..10 {
             unit_a.alter(TagInner(0), format!("A_{i}")).await?;
@@ -854,13 +835,11 @@ mod tests {
         let unit_a = Unit::<TagInner, TagInner>::new("A");
         unit_a.add_source(TagInner(0), 10, None).await?;
         unit_a.add_source(TagInner(1), 10, None).await?;
-        let reader = unit_a
-            .merge_group::<TagInner, _, _>(10, |states| {
-                states
-                    .iter()
-                    .fold("".into(), |init, item| format!("{init}, {}", item.1))
-            })
-            .await?;
+        let reader = unit_a.merge_group::<TagInner, _, _>(10, |states| {
+            states
+                .iter()
+                .fold("".into(), |init, item| format!("{init}, {}", item.1))
+        })?;
         unit_a.add_reader(TagOuter(0, 0), reader).await?;
         for i in 0..10 {
             unit_a.alter(TagInner(0), format!("A_{i}")).await?;
@@ -880,9 +859,8 @@ mod tests {
         unit_b
             .add_reader(TagOuter(0, 0), unit_a.reader(TagInner(0))?)
             .await?;
-        let (reader_1, reader_2) = unit_b
-            .split_reader_2(TagOuter(0, 0), |ref v| (format!("NEW_{}", v), v.len()))
-            .await?;
+        let (reader_1, reader_2) =
+            unit_b.split_reader_2(TagOuter(0, 0), |ref v| (format!("NEW_{}", v), v.len()))?;
         unit_b.add_reader(TagOuter(0, 1), reader_1).await?;
         unit_b
             .add_reader(
@@ -917,15 +895,13 @@ mod tests {
             .await?;
         let counter = Arc::new(AtomicUsize::new(0));
         let counter_c = counter.clone();
-        unit_b
-            .watch(TagOuter(0, 0), move |_| {
-                let counter_cc = counter_c.clone();
-                Box::pin(async move {
-                    counter_cc.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                })
+        unit_b.watch(TagOuter(0, 0), move |_| {
+            let counter_cc = counter_c.clone();
+            Box::pin(async move {
+                counter_cc.fetch_add(1, Ordering::AcqRel);
+                Ok(())
             })
-            .await?;
+        })?;
         let mut join_set = JoinSet::new();
         join_set.spawn(async move {
             let mut i = 0;
@@ -970,15 +946,13 @@ mod tests {
             .await?;
         let counter = Arc::new(AtomicUsize::new(0));
         let counter_c = counter.clone();
-        unit_b
-            .watch(TagOuter(0, 0), move |_| {
-                let counter_cc = counter_c.clone();
-                Box::pin(async move {
-                    counter_cc.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                })
+        unit_b.watch(TagOuter(0, 0), move |_| {
+            let counter_cc = counter_c.clone();
+            Box::pin(async move {
+                counter_cc.fetch_add(1, Ordering::AcqRel);
+                Ok(())
             })
-            .await?;
+        })?;
         let mut join_set = JoinSet::new();
         join_set.spawn(async move {
             let mut i = 0;

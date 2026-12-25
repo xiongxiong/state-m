@@ -409,7 +409,7 @@ where
     }
 
     /// Watch a tag, and responds to it's state events.
-    pub async fn watch<T, F>(&self, tag: T, func: F) -> Result<CancellationToken, GetHandleError<K>>
+    pub fn watch<T, F>(&self, tag: T, func: F) -> Result<CancellationToken, GetHandleError<K>>
     where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
@@ -487,10 +487,7 @@ where
     }
 
     /// Watch a group of tags, and responds to their state events, all of these tags should have the same associated value type.
-    pub async fn watch_group<T, F>(
-        &self,
-        func: F,
-    ) -> Result<CancellationToken, TagGroupUsageError<K>>
+    pub fn watch_group<T, F>(&self, func: F) -> Result<CancellationToken, TagGroupUsageError<K>>
     where
         K: KeyIsTag<T>,
         T: 'static
@@ -561,7 +558,7 @@ where
     ///
     /// The bridge task starts when the returned reader is first consumed.
     /// Events emitted before that are not replayed.
-    pub async fn influx_group<T>(
+    pub fn influx_group<T>(
         &self,
         capacity: usize,
     ) -> Result<Reader<T::Value>, TagGroupUsageError<K>>
@@ -633,7 +630,7 @@ where
     ///
     /// The bridge task starts when the returned reader is first consumed.
     /// Events emitted before that are not replayed.
-    pub async fn merge_group<T, S, F>(
+    pub fn merge_group<T, S, F>(
         &self,
         capacity: usize,
         func: F,
@@ -1102,11 +1099,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// Watch a state handle, responding to state change events.
     /// * `tag` - the 'Tag' of the state handle.
     /// * `func` - the function used to handle state change events.
-    async fn watch<T, F>(
-        &self,
-        tag: T,
-        func: F,
-    ) -> Result<CancellationToken, GetHandleError<Self::K>>
+    fn watch<T, F>(&self, tag: T, func: F) -> Result<CancellationToken, GetHandleError<Self::K>>
     where
         T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
         T::Value: AsState,
@@ -1116,15 +1109,12 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
             ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
             + Send,
     {
-        self.state_machine().watch(tag, func).await
+        self.state_machine().watch(tag, func)
     }
 
     /// Watch states of tags in the dimension of tag type.
     /// * `func` - how to respond to state change events of tags of the same tag type.
-    async fn watch_group<T, F>(
-        &self,
-        func: F,
-    ) -> Result<CancellationToken, TagGroupUsageError<Self::K>>
+    fn watch_group<T, F>(&self, func: F) -> Result<CancellationToken, TagGroupUsageError<Self::K>>
     where
         Self::K: KeyIsTag<T>,
         T: 'static
@@ -1148,14 +1138,14 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
             ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
             + Send,
     {
-        self.state_machine().watch_group::<T, _>(func).await
+        self.state_machine().watch_group::<T, _>(func)
     }
 
     /// Influx a group of tags to get a single reader.
     ///
     /// The bridge task starts when the returned reader is first consumed.
     /// * `capacity` - the capacity of new state channel.
-    async fn influx_group<T>(
+    fn influx_group<T>(
         &self,
         capacity: usize,
     ) -> Result<Reader<T::Value>, TagGroupUsageError<Self::K>>
@@ -1177,7 +1167,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
             + Unpin,
         T::Value: AsState,
     {
-        self.state_machine().influx_group::<T>(capacity).await
+        self.state_machine().influx_group::<T>(capacity)
     }
 
     /// Merge states of tags in the dimension of tag type.
@@ -1185,7 +1175,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// The bridge task starts when the returned reader is first consumed.
     /// * `capacity` - the capacity of new state channel.
     /// * `func` - how to merge states of tags of the same tag type.
-    async fn merge_group<T, S, F>(
+    fn merge_group<T, S, F>(
         &self,
         capacity: usize,
         func: F,
@@ -1209,7 +1199,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         S: AsState,
         F: 'static + Fn(Vec<(T, T::Value)>) -> S + Send,
     {
-        self.state_machine().merge_group(capacity, func).await
+        self.state_machine().merge_group(capacity, func)
     }
 
     watch_impl!(2);
