@@ -2,6 +2,26 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## 1.0.0 - 2026-12-25
+### Packages
+- state-m-macro locked to state-m-macro-0.2.33
+- state-m locked to state-m-0.9.7
+### Global changes
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>sync reader/watcher APIs, rewrite docs, bump to 1.0.0 - (3c149db) - wangjirong, *Claude Code*
+#### Refactoring
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>rename reader merge/split APIs by input kind - (752808c) - wangjirong, *Claude Code*
+#### Miscellaneous Chores
+- (**version**) 0.6.6 - (b1a090a) - wangjirong
+- (**version**) 0.6.6 - (8b0d8cb) - wangjirong
+- (**version**) 0.6.6 - (ae0d790) - wangjirong
+- (**version**) 0.6.6 - (2e2980d) - wangjirong
+- (**version**) 0.6.6 - (14101a7) - wangjirong
+- update - (32e0877) - wangjirong
+- update - (41d8eed) - wangjirong
+
+- - -
+
 ## 0.6.6 - 2026-12-19
 ### Package updates
 - state-m-macro bumped to state-m-macro-0.2.32
