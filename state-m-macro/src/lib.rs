@@ -17,6 +17,97 @@ use syn::{
 
 const STATE_TAG_ARGS: &str = "#[state_tag(generics = <A>, assoc = AssocType, label = \"AssocLabel\", hidden = false, record = true)]";
 
+fn arity(input: TokenStream) -> usize {
+    let n = syn::parse::<LitInt>(input)
+        .unwrap_or_else(|e| panic!("Arity must be an integer literal: {e}"))
+        .base10_parse::<usize>()
+        .expect("Input can only be a number of type [usize].");
+    assert!(n > 1, "Input number should be greater than 1.");
+    n
+}
+
+fn comma_join(items: impl Iterator<Item = TokenStream2>) -> Vec<TokenStream2> {
+    itertools::intersperse(items, quote! {,}).collect()
+}
+
+fn type_tokens(n: usize) -> Vec<TokenStream2> {
+    comma_join((0..n).map(|i| {
+        let typ = format_ident!("T{i}");
+        quote! {#typ}
+    }))
+}
+
+fn tag_param_tokens(n: usize) -> Vec<TokenStream2> {
+    comma_join((0..n).map(|i| {
+        let name = format_ident!("tag_{i}");
+        let typ = format_ident!("T{i}");
+        quote! {#name: #typ}
+    }))
+}
+
+fn callback_type_tokens(n: usize) -> Vec<TokenStream2> {
+    comma_join((0..n).map(|i| {
+        let typ = format_ident!("T{i}");
+        quote! {(#typ, StateChange<#typ::Value>)}
+    }))
+}
+
+fn value_type_tokens(n: usize) -> Vec<TokenStream2> {
+    comma_join((0..n).map(|i| {
+        let typ = format_ident!("T{i}");
+        quote! {#typ::Value}
+    }))
+}
+
+fn watch_group_callback_type_tokens(n: usize) -> Vec<TokenStream2> {
+    comma_join((0..n).map(|i| {
+        let typ = format_ident!("T{i}");
+        quote! {Vec<(#typ, StateChange<#typ::Value>)>}
+    }))
+}
+
+fn group_callback_type_tokens(n: usize) -> Vec<TokenStream2> {
+    comma_join((0..n).map(|i| {
+        let typ = format_ident!("T{i}");
+        quote! {Vec<(#typ, #typ::Value)>}
+    }))
+}
+
+fn tag_bounds(n: usize, key: &TokenStream2, extra: &TokenStream2) -> Vec<TokenStream2> {
+    (0..n)
+        .map(|i| {
+            let typ = format_ident!("T{i}");
+            quote! {
+                #typ: 'static + Clone + Debug + #extra Into<#key> + StateTag + Send + Sync,
+                #typ::Value: AsState,
+            }
+        })
+        .collect()
+}
+
+fn state_type_tokens(n: usize) -> Vec<TokenStream2> {
+    comma_join((0..n).map(|i| {
+        let typ = format_ident!("S{i}");
+        quote! {#typ}
+    }))
+}
+
+fn reader_type_tokens(n: usize) -> Vec<TokenStream2> {
+    comma_join((0..n).map(|i| {
+        let typ = format_ident!("S{i}");
+        quote! {Reader<#typ>}
+    }))
+}
+
+fn state_bound_tokens(n: usize) -> Vec<TokenStream2> {
+    (0..n)
+        .map(|i| {
+            let typ = format_ident!("S{i}");
+            quote! {#typ: AsState,}
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 struct StateTagArgs {
     pub generics: AttributePropertyGenerics,
@@ -235,7 +326,7 @@ fn push_error(acc: &mut Option<syn::Error>, e: syn::Error) {
     }
 }
 
-fn attrs_except(attrs: &Vec<Attribute>, excepts: Vec<&str>) -> Vec<Attribute> {
+fn attrs_except(attrs: &[Attribute], excepts: Vec<&str>) -> Vec<Attribute> {
     attrs
         .iter()
         .filter(|v| excepts.iter().all(|e| !v.path().is_ident(e)))
@@ -243,7 +334,7 @@ fn attrs_except(attrs: &Vec<Attribute>, excepts: Vec<&str>) -> Vec<Attribute> {
         .collect()
 }
 
-fn q_attrs_except(attrs: &Vec<Attribute>, excepts: Vec<&str>) -> TokenStream2 {
+fn q_attrs_except(attrs: &[Attribute], excepts: Vec<&str>) -> TokenStream2 {
     let attrs_n: Vec<_> = attrs_except(attrs, excepts);
     let mut qs: Vec<_> = Vec::new();
     for attr in attrs_n {
@@ -276,14 +367,12 @@ fn state_tag_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
     let i_g_idents = i_gene
         .params
         .iter()
-        .map(|v| match v {
+        .filter_map(|v| match v {
             syn::GenericParam::Type(type_param) => Some(type_param.ident.clone()),
             _ => None,
         })
-        .filter(|v| v.is_some())
-        .map(|v| v.unwrap())
         .collect::<Vec<_>>();
-    let q_i_g_args = if i_g_idents.len() > 0 {
+    let q_i_g_args = if !i_g_idents.is_empty() {
         let qs = itertools::intersperse(i_g_idents.iter().map(|v| quote! {#v}), quote! {,})
             .collect::<Vec<_>>();
         quote! {
@@ -295,29 +384,25 @@ fn state_tag_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
     let get_t_g_idents = |fields: &Punctuated<Field, Comma>, genes: AttributePropertyGenerics| {
         let mut idents = fields
             .iter()
-            .map(|v| match &v.ty {
+            .filter_map(|v| match &v.ty {
                 Type::Path(type_path) => type_path.path.segments.last().map(|s| s.ident.clone()),
                 _ => None,
             })
-            .filter(|v| v.is_some())
-            .map(|v| v.unwrap())
             .collect::<Vec<_>>();
         if let Some(g) = genes.internal() {
             let mut g_idents = g
                 .params
                 .iter()
-                .map(|p| match p {
+                .filter_map(|p| match p {
                     syn::GenericParam::Type(type_param) => Some(type_param.ident.clone()),
                     _ => None,
                 })
-                .filter(|v| v.is_some())
-                .map(|v| v.unwrap())
                 .collect::<Vec<_>>();
             idents.append(&mut g_idents);
         }
         idents
     };
-    let get_q_t_g_args = |idents: &Vec<Ident>| {
+    let get_q_t_g_args = |idents: &[Ident]| {
         let q_idents = itertools::intersperse(
             idents
                 .iter()
@@ -327,13 +412,13 @@ fn state_tag_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
             quote! {,},
         )
         .collect::<Vec<_>>();
-        if q_idents.len() > 0 {
+        if !q_idents.is_empty() {
             quote! {<#(#q_idents)*>}
         } else {
             quote! {}
         }
     };
-    let get_q_t_where = |idents: &Vec<Ident>| match &i_gene.where_clause {
+    let get_q_t_where = |idents: &[Ident]| match &i_gene.where_clause {
         Some(clause) => {
             let q_pres = itertools::intersperse(
                 clause
@@ -353,12 +438,11 @@ fn state_tag_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
                         }
                         _ => false,
                     })
-                    .cloned()
                     .map(|v| quote! { #v }),
                 quote! {,},
             )
             .collect::<Vec<_>>();
-            if q_pres.len() > 0 {
+            if !q_pres.is_empty() {
                 quote! {
                     where #(#q_pres)*
                 }
@@ -457,14 +541,12 @@ fn state_tag_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
                                     let t_g_idents: Vec<_> = g
                                         .params
                                         .iter()
-                                        .map(|p| match p {
+                                        .filter_map(|p| match p {
                                             syn::GenericParam::Type(type_param) => {
                                                 Some(type_param.ident.clone())
                                             }
                                             _ => None,
                                         })
-                                        .filter(|v| v.is_some())
-                                        .map(|v| v.unwrap())
                                         .collect();
                                     let g_args = itertools::intersperse(
                                         t_g_idents.iter().map(|v| quote! { #v }),
@@ -746,13 +828,9 @@ fn state_tag_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
 }
 
 #[proc_macro]
-pub fn influx_reader(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let method_name = format_ident!("influx_reader_{n}");
+pub fn influx_readers(input: TokenStream) -> TokenStream {
+    let n = arity(input);
+    let method_name = format_ident!("influx_readers_{n}");
     let readers: Vec<_> = itertools::intersperse(
         (0..n).map(|i| {
             let name = format_ident!("reader_{}", i);
@@ -781,14 +859,9 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
     let input_subs: Vec<_> = (0..n)
         .map(|i| {
             let rx_name = format_ident!("rx_{}", i);
-            let sender_name = format_ident!("sender_{}", i);
             let input_name = format_ident!("input_{}", i);
             quote! {
-                let Some(#sender_name) = #input_name.0.upgrade() else {
-                    liveness.close();
-                    return;
-                };
-                let mut #rx_name = #sender_name.subscribe();
+                let mut #rx_name = #input_name.0.subscribe();
             }
         })
         .collect();
@@ -800,6 +873,7 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
             }
         })
         .collect();
+    let input_names: Vec<_> = (0..n).map(|i| format_ident!("input_{}", i)).collect();
     let pc_params: Vec<_> = itertools::intersperse(
         (0..n).map(|i| {
             let reader = format_ident!("reader_{}", i);
@@ -822,7 +896,7 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
                 res = #rx_name.recv() => {
                     match res {
                         Ok(s) => {
-                            if tx_c.send(s).is_err() {
+                            if !send_weak(&tx_weak, s) {
                                 break;
                             }
                         },
@@ -840,18 +914,24 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
         })
         .collect();
     quote! {
-        /// Influx of several readers.
+        /// Forward events from several external readers into one reader.
         ///
+        /// Inputs are `Reader` values, not tags: use `merge_tags_N` for the
+        /// latest values of tags registered in one state machine.
         /// The bridge task starts when the returned reader is first consumed.
         /// Events emitted before that are not replayed.
+        ///
+        /// # Panics
+        /// Panics if `capacity` is zero.
         pub fn #method_name<T>(
             #(#readers)*, capacity: usize,
         ) -> Reader<T>
         where
             T: AsState,
         {
+            assert!(capacity > 0, "capacity must be greater than zero");
             let (tx, _) = channel(capacity);
-            let tx_c = tx.clone();
+            let tx_weak = tx.downgrade();
             #(#input_vars)*
             let pass_checks: Vec<_> = itertools::concat(vec![
                 #(#pc_params)*
@@ -872,6 +952,8 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
                 #(#input_subs)*
                 #(#input_starts)*
                 tokio::spawn(async move {
+                    // Keep input channels alive while this bridge runs.
+                    let _inputs = (#(#input_names),*);
                     loop {
                         tokio::select! {
                             #(#sel_branches)*
@@ -888,47 +970,11 @@ pub fn influx_reader(input: TokenStream) -> TokenStream {
 
 #[proc_macro]
 pub fn watch_sm(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_params: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let name = format_ident!("tag_{}", i);
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #name: #typ
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let fn_params_typ: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                (#typ, StateChange<#typ::Value>),
-            }
-        })
-        .collect();
+    let n = arity(input);
+    let tag_typs = type_tokens(n);
+    let tag_params = tag_param_tokens(n);
+    let tag_typ_cons = tag_bounds(n, &quote! {K}, &quote! {});
+    let fn_params_typ = callback_type_tokens(n);
     let vec_tags: Vec<_> = itertools::intersperse(
         (0..n).map(|i| {
             let name = format_ident!("tag_{}", i);
@@ -946,7 +992,7 @@ pub fn watch_sm(input: TokenStream) -> TokenStream {
             let rx_name = format_ident!("rx_{}", i);
             let token_name = format_ident!("token_{}", i);
             quote! {
-                    let #handle_name = self.get_handle(#tag_name.clone())?;
+                    let #handle_name = self.get_handle(&#tag_name)?;
                     let (mut #rx_name, #token_name) = #handle_name.fanout();
             }
         })
@@ -1052,111 +1098,12 @@ pub fn watch_sm(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
-pub fn watch_decl(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_params: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let name = format_ident!("tag_{}", i);
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #name: #typ
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let fn_params_typ: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                (#typ, StateChange<#typ::Value>),
-            }
-        })
-        .collect();
-    let get_q_method = |m_name: Ident| {
-        quote! {
-            fn #m_name<#(#tag_typs)*, F>(&self, #(#tag_params)*, func: F) -> Result<CancellationToken, TagUsageError<Self::K>>
-            where
-                #(#tag_typ_cons)*
-                F: 'static
-                    + Fn(
-                        #(#fn_params_typ)*
-                    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
-                    + Send;
-        }
-    };
-    let norm_method = get_q_method(format_ident!("watch_{n}"));
-    quote! {
-        /// Watch multiple state readers simultaneously, state events from these readers arrived in queue.
-        #norm_method
-    }
-    .into()
-}
-
-#[proc_macro]
 pub fn watch_impl(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_params: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let name = format_ident!("tag_{}", i);
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #name: #typ
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let fn_params_typ: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                (#typ, StateChange<#typ::Value>),
-            }
-        })
-        .collect();
+    let n = arity(input);
+    let tag_typs = type_tokens(n);
+    let tag_params = tag_param_tokens(n);
+    let tag_typ_cons = tag_bounds(n, &quote! {Self::K}, &quote! {});
+    let fn_params_typ = callback_type_tokens(n);
     let params: Vec<_> = itertools::intersperse(
         (0..n).map(|i| {
             let name = format_ident!("tag_{}", i);
@@ -1190,49 +1137,13 @@ pub fn watch_impl(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
-pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let method_name = format_ident!("merge_reader_{n}");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_params: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let name = format_ident!("tag_{}", i);
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #name: #typ
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let fn_params_typ: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ::Value,
-            }
-        })
-        .collect();
+pub fn merge_tags_sm(input: TokenStream) -> TokenStream {
+    let n = arity(input);
+    let method_name = format_ident!("merge_tags_{n}");
+    let tag_typs = type_tokens(n);
+    let tag_params = tag_param_tokens(n);
+    let tag_typ_cons = tag_bounds(n, &quote! {K}, &quote! {});
+    let fn_params_typ = value_type_tokens(n);
     let vec_tags: Vec<_> = itertools::intersperse(
         (0..n).map(|i| {
             let name = format_ident!("tag_{}", i);
@@ -1249,7 +1160,7 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
             let handle_name = format_ident!("handle_{}", i);
             let weak_name = format_ident!("weak_{}", i);
             quote! {
-                let #handle_name = self.get_handle(#tag_name.clone())?;
+                let #handle_name = self.get_handle(&#tag_name)?;
                 let #weak_name = #handle_name.downgrade();
             }
         })
@@ -1280,7 +1191,7 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
     let chan_decl = {
         quote! {
             let (tx, _) = tokio::sync::broadcast::channel(capacity);
-            let tx_c = tx.clone();
+            let tx_weak = tx.downgrade();
         }
     };
     let sel_tokens: Vec<_> = (0..n)
@@ -1328,15 +1239,14 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
                         Ok((s_cur, _)) => {
                             #(#state_decls)*
                             let value = func(#(#all_state_names)*);
-                            let event = StateEvent {
-                                state: State {
+                            let event = StateEvent::new(
+                                State {
                                     value,
                                     timestamp: chrono::Utc::now(),
                                 },
-                                is_touch: false,
-                                close_handle: None,
-                            };
-                            if tx_c.send(event).is_err() {
+                                false,
+                            );
+                            if !send_weak(&tx_weak, event) {
                                 break;
                             }
                         }
@@ -1347,8 +1257,9 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
         })
         .collect();
     quote! {
-        /// Merge multiple state readers into one.
+        /// Merge the latest values of several tags registered in this state machine.
         ///
+        /// Inputs are tags; for external `Reader` inputs use `influx_readers_N`.
         /// The bridge task starts when the returned reader is first consumed.
         pub fn #method_name<#(#tag_typs)*, S, F>(&self, #(#tag_params)*, capacity: usize, func: F) -> Result<Reader<S>, TagUsageError<K>>
         where
@@ -1359,6 +1270,9 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
             let tags: Vec<K> = vec![#(#vec_tags)*];
             if !tags.iter().duplicates().collect::<Vec<_>>().is_empty() {
                 return Err(TagUsageError::DuplicatedTags);
+            }
+            if capacity == 0 {
+                return Err(TagUsageError::InvalidCapacity(capacity));
             }
             let id = self.0.clone();
             #(#handle_vars)*
@@ -1372,7 +1286,7 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
                 }
                 #(#fanout_vars)*
                 tokio::spawn(async move {
-                    tracing::info!("{id} | merge_reader_{} | {tags:?} -- start", #n);
+                    tracing::info!("{id} | merge_tags_{} | {tags:?} -- start", #n);
                     loop {
                         tokio::select! {
                             biased;
@@ -1381,7 +1295,7 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
                         }
                     }
                     liveness.close();
-                    tracing::info!("{id} | merge_reader_{} | {tags:?} -- close", #n);
+                    tracing::info!("{id} | merge_tags_{} | {tags:?} -- close", #n);
                 });
             });
             Ok(reader)
@@ -1390,105 +1304,13 @@ pub fn merge_reader_sm(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
-pub fn merge_reader_decl(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let method_name = format_ident!("merge_reader_{n}");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_params: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let name = format_ident!("tag_{}", i);
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #name: #typ
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let fn_params_typ: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ::Value,
-            }
-        })
-        .collect();
-    quote! {
-        /// Merge multiple state readers into one.
-        ///
-        /// The bridge task starts when the returned reader is first consumed.
-        fn #method_name<#(#tag_typs)*, S, F>(&self, #(#tag_params)*, capacity: usize, func: F) -> Result<Reader<S>, TagUsageError<Self::K>>
-        where
-            #(#tag_typ_cons)*
-            S: AsState,
-            F: 'static + Fn(#(#fn_params_typ)*) -> S + Send;
-    }.into()
-}
-
-#[proc_macro]
-pub fn merge_reader_impl(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let method_name = format_ident!("merge_reader_{n}");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_params: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let name = format_ident!("tag_{}", i);
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #name: #typ
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let fn_params_typ: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ::Value,
-            }
-        })
-        .collect();
+pub fn merge_tags_impl(input: TokenStream) -> TokenStream {
+    let n = arity(input);
+    let method_name = format_ident!("merge_tags_{n}");
+    let tag_typs = type_tokens(n);
+    let tag_params = tag_param_tokens(n);
+    let tag_typ_cons = tag_bounds(n, &quote! {Self::K}, &quote! {});
+    let fn_params_typ = value_type_tokens(n);
     let tag_names: Vec<_> = itertools::intersperse(
         (0..n).map(|i| {
             let name = format_ident!("tag_{}", i);
@@ -1512,44 +1334,19 @@ pub fn merge_reader_impl(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
-pub fn split_reader_sm(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let method_name = format_ident!("split_reader_{n}");
-    let state_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("S{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let reader_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("S{}", i);
-            quote! {Reader<#typ>}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let state_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("S{}", i);
-            quote! {
-                #typ: AsState,
-            }
-        })
-        .collect();
+pub fn split_tag_sm(input: TokenStream) -> TokenStream {
+    let n = arity(input);
+    let method_name = format_ident!("split_tag_{n}");
+    let state_typs = state_type_tokens(n);
+    let reader_typs = reader_type_tokens(n);
+    let state_typ_cons = state_bound_tokens(n);
     let decl_vars: Vec<_> = (0..n)
         .map(|i| {
             let tx_name = format_ident!("tx_{}", i);
             let tx_name_c = format_ident!("tx_{}_c", i);
             quote! {
                 let (#tx_name, _) = tokio::sync::broadcast::channel(capacity);
-                let #tx_name_c = #tx_name.clone();
+                let #tx_name_c = #tx_name.downgrade();
             }
         })
         .collect();
@@ -1567,17 +1364,14 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
             let event_name = format_ident!("e_{}", i);
             let tx_name_c = format_ident!("tx_{}_c", i);
             quote! {
-                let #event_name = StateEvent {
-                    state: State {
+                let #event_name = StateEvent::new(
+                    State {
                         value: #value_name,
                         timestamp: s_cur.timestamp.clone(),
                     },
-                    is_touch: false,
-                    close_handle: None,
-                };
-                if #tx_name_c.send(#event_name).is_err() {
-                    break;
-                }
+                    false,
+                );
+                alive |= send_weak(&#tx_name_c, #event_name);
             }
         })
         .collect();
@@ -1616,7 +1410,7 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
             #(#state_typ_cons)*
         {
             let id = self.0.clone();
-            let handle = self.get_handle(tag.clone())?;
+            let handle = self.get_handle(&tag)?;
             let upstream = handle.lifeline();
             let weak_handle = handle.downgrade();
             let capacity = handle.capacity();
@@ -1634,7 +1428,7 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
                 };
                 let (mut rx, token) = handle.fanout();
                 tokio::spawn(async move {
-                    tracing::info!("{id} | split_reader_{} | {tag:?} | {res_typ_name} -- start", #n);
+                    tracing::info!("{id} | split_tag_{} | {tag:?} | {res_typ_name} -- start", #n);
                     loop {
                         tokio::select! {
                             biased;
@@ -1643,7 +1437,11 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
                                 match r {
                                     Ok((s_cur, _)) => {
                                         let (#(#value_names)*) = func(s_cur.value);
+                                        let mut alive = false;
                                         #(#send_states)*
+                                        if !alive {
+                                            break;
+                                        }
                                     },
                                     Err(_) => break,
                                 }
@@ -1651,7 +1449,7 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
                         }
                     }
                     liveness.close();
-                    tracing::info!("{id} | split_reader_{} | {tag:?} | {res_typ_name} -- close", #n);
+                    tracing::info!("{id} | split_tag_{} | {tag:?} | {res_typ_name} -- close", #n);
                 });
             });
             let start_handle = #first_reader.start_handle();
@@ -1663,83 +1461,12 @@ pub fn split_reader_sm(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
-pub fn split_reader_decl(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let method_name = format_ident!("split_reader_{n}");
-    let state_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("S{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let reader_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("S{}", i);
-            quote! {Reader<#typ>}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let state_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("S{}", i);
-            quote! {
-                #typ: AsState,
-            }
-        })
-        .collect();
-    quote!{
-        /// Split a state reader into multiple state readers.
-        ///
-        /// The bridge task starts when one of the returned readers is first
-        /// consumed.
-        fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Result<(#(#reader_typs)*), GetHandleError<Self::K>>
-        where
-            T: 'static + Clone + Debug + Into<Self::K> + StateTag + Send + Sync,
-            T::Value: AsState,
-            F: 'static + Fn(T::Value) -> (#(#state_typs)*) + Send,
-            #(#state_typ_cons)*;
-    }.into()
-}
-
-#[proc_macro]
-pub fn split_reader_impl(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let method_name = format_ident!("split_reader_{n}");
-    let state_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("S{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let reader_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("S{}", i);
-            quote! {Reader<#typ>}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let state_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("S{}", i);
-            quote! {
-                #typ: AsState,
-            }
-        })
-        .collect();
+pub fn split_tag_impl(input: TokenStream) -> TokenStream {
+    let n = arity(input);
+    let method_name = format_ident!("split_tag_{n}");
+    let state_typs = state_type_tokens(n);
+    let reader_typs = reader_type_tokens(n);
+    let state_typ_cons = state_bound_tokens(n);
     quote!{
         fn #method_name<T, F, #(#state_typs)*>(&self, tag: T, func: F) -> Result<(#(#reader_typs)*), GetHandleError<Self::K>>
         where
@@ -1755,21 +1482,10 @@ pub fn split_reader_impl(input: TokenStream) -> TokenStream {
 
 #[proc_macro]
 pub fn watch_group_sm(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
+    let n = arity(input);
     let method_name_str = format!("watch_group_{n}");
     let method_name = format_ident!("{method_name_str}");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
+    let tag_typs = type_tokens(n);
     let tag_names: Vec<_> = itertools::intersperse(
         (0..n).map(|i| {
             let typ = format_ident!("T{}", i);
@@ -1786,25 +1502,12 @@ pub fn watch_group_sm(input: TokenStream) -> TokenStream {
             }
         })
         .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<K> + StateTag + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<K, Error = &'static str> + Unpin,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let func_arg_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                Vec<(#typ, StateChange<#typ::Value>)>
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
+    let tag_typ_cons = tag_bounds(
+        n,
+        &quote! {K},
+        &quote! {Eq + std::hash::Hash + Ord + PartialEq + PartialOrd + TryFrom<K, Error = &'static str> + Unpin +},
+    );
+    let func_arg_typs = watch_group_callback_type_tokens(n);
     let all_tag_typ_names: Vec<_> = itertools::intersperse(
         (0..n).map(|i| {
             let typ = format_ident!("T{i}");
@@ -1821,22 +1524,7 @@ pub fn watch_group_sm(input: TokenStream) -> TokenStream {
         let handles = format_ident!("handles_{i}");
         let stream_map = format_ident!("stream_map_{i}");
         quote! {
-            let #tags = self
-                .1
-                .iter()
-                .filter(|v| KeyIsTag::<#typ>::predicate(v.key()))
-                .map(|v| #typ::try_from(v.key().clone()).unwrap())
-                .sorted()
-                .collect::<Vec<_>>();
-            if #tags.is_empty() {
-                return Err(TagGroupUsageError::NoTagOfTyp(
-                    std::any::type_name::<#typ>().into(),
-                ));
-            }
-            let #handles: Vec<_> = #tags
-                .iter()
-                .map(|t| self.get_handle(t.clone()).unwrap())
-                .collect();
+            let (#tags, #handles) = self.group_items::<#typ>()?;
             let mut #stream_map: StreamMap<#typ, _> = StreamMap::new();
             for (t, h) in #tags.iter().zip(#handles.iter()) {
                 #stream_map.insert((*t).clone(), BroadcastStream::new(h.fanout().0));
@@ -1947,82 +1635,11 @@ pub fn watch_group_sm(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
-pub fn watch_group_decl(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let method_name_str = format!("watch_group_{n}");
-    let method_name = format_ident!("{method_name_str}");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let key_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                Self::K: KeyIsTag<#typ>,
-            }
-        })
-        .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + StateTag + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let func_arg_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                Vec<(#typ, StateChange<#typ::Value>)>
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
-    quote! {
-        /// Watch states of tags in the dimension of tag type.
-        /// * `func` - how to respond to state change events of tags of the same tag type.
-        fn #method_name<#(#tag_typs)*, F>(&self, func: F) -> Result<CancellationToken, TagGroupUsageError<Self::K>>
-        where
-            #(#key_typ_cons)*
-            #(#tag_typ_cons)*
-            F: 'static
-                + Fn(
-                    #(#func_arg_typs)*,
-                ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
-                + Send;
-    }
-    .into()
-}
-
-#[proc_macro]
 pub fn watch_group_impl(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
+    let n = arity(input);
     let method_name_str = format!("watch_group_{n}");
     let method_name = format_ident!("{method_name_str}");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
+    let tag_typs = type_tokens(n);
     let key_typ_cons: Vec<_> = (0..n)
         .map(|i| {
             let typ = format_ident!("T{}", i);
@@ -2031,25 +1648,12 @@ pub fn watch_group_impl(input: TokenStream) -> TokenStream {
             }
         })
         .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + StateTag + Ord + PartialEq + PartialOrd + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let func_arg_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                Vec<(#typ, StateChange<#typ::Value>)>
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
+    let tag_typ_cons = tag_bounds(
+        n,
+        &quote! {Self::K},
+        &quote! {Eq + std::hash::Hash + Ord + PartialEq + PartialOrd + TryFrom<Self::K, Error = &'static str> + Unpin +},
+    );
+    let func_arg_typs = watch_group_callback_type_tokens(n);
     quote! {
         fn #method_name<#(#tag_typs)*, F>(&self, func: F) -> Result<CancellationToken, TagGroupUsageError<Self::K>>
         where
@@ -2068,21 +1672,11 @@ pub fn watch_group_impl(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
-pub fn merge_group_sm(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    let method_name_str = format!("merge_group_{n}");
+pub fn merge_grp_tags_sm(input: TokenStream) -> TokenStream {
+    let n = arity(input);
+    let method_name_str = format!("merge_grp_tags_{n}");
     let method_name = format_ident!("{method_name_str}");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
+    let tag_typs = type_tokens(n);
     let key_typ_cons: Vec<_> = (0..n)
         .map(|i| {
             let typ = format_ident!("T{}", i);
@@ -2091,25 +1685,12 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
             }
         })
         .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<K> + StateTag + PartialEq + Send + Sync + TryFrom<K, Error = &'static str> + Unpin,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let func_arg_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                Vec<(#typ, #typ::Value)>
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
+    let tag_typ_cons = tag_bounds(
+        n,
+        &quote! {K},
+        &quote! {Eq + std::hash::Hash + Ord + PartialEq + TryFrom<K, Error = &'static str> + Unpin +},
+    );
+    let func_arg_typs = group_callback_type_tokens(n);
     let all_tag_typ_names: Vec<_> = itertools::intersperse(
         (0..n).map(|i| {
             let typ = format_ident!("T{i}");
@@ -2127,21 +1708,7 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
         let weaks = format_ident!("weaks_{i}");
         let caches = format_ident!("caches_{i}");
         quote! {
-            let #tags = self
-                .1
-                .iter()
-                .filter(|v| KeyIsTag::<#typ>::predicate(v.key()))
-                .map(|v| #typ::try_from(v.key().clone()).unwrap())
-                .collect::<Vec<_>>();
-            if #tags.is_empty() {
-                return Err(TagGroupUsageError::NoTagOfTyp(
-                    std::any::type_name::<#typ>().into(),
-                ));
-            }
-            let #handles: Vec<_> = #tags
-                .iter()
-                .map(|t| self.get_handle(t.clone()).unwrap())
-                .collect();
+            let (#tags, #handles) = self.group_items::<#typ>()?;
             let #weaks: Vec<_> = #handles.iter().map(|h| h.downgrade()).collect();
             let #caches: Vec<_> = #handles.iter().map(|h| h.cache_r()).collect();
         }
@@ -2192,7 +1759,7 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
             quote! {
                 let #states = #tags.iter()
                     .zip(#caches.iter())
-                    .map(|(t, c)| ((*t).clone(), c.read().unwrap().value.clone()))
+                    .map(|(t, c)| ((*t).clone(), c.load().value.clone()))
                     .collect::<Vec<_>>();
             }
         });
@@ -2211,15 +1778,14 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
                     Some((j, Ok(_))) => {
                         let (#(#states_names)*) = get_all_states();
                         let value = func(#(#states_names)*);
-                        let event = StateEvent {
-                            state: State {
+                        let event = StateEvent::new(
+                            State {
                                 value,
                                 timestamp: chrono::Utc::now(),
                             },
-                            is_touch: false,
-                            close_handle: None,
-                        };
-                        if tx_c.send(event).is_err() {
+                            false,
+                        );
+                        if !send_weak(&tx_weak, event) {
                             break;
                         }
                     }
@@ -2244,12 +1810,15 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
             if !all_tag_typ_names.iter().duplicates().collect::<Vec<_>>().is_empty() {
                 return Err(TagGroupUsageError::DuplicatedTagTyps.into());
             }
+            if capacity == 0 {
+                return Err(TagGroupUsageError::InvalidCapacity(capacity));
+            }
             #(#decl_vars)*
             let mut upstreams: Vec<_> = Vec::new();
             #(#upstream_inits)*
             let id = self.0.clone();
             let (tx, _) = tokio::sync::broadcast::channel(capacity);
-            let tx_c = tx.clone();
+            let tx_weak = tx.downgrade();
             let mut reader = Reader::new(capacity, tx, Arc::pin(|| Box::pin(async move { State::unset() })));
             reader.set_upstreams_all(upstreams);
             reader.defer_start(move |liveness| {
@@ -2277,22 +1846,11 @@ pub fn merge_group_sm(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
-pub fn merge_group_decl(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let method_name_str = format!("merge_group_{n}");
+pub fn merge_grp_tags_impl(input: TokenStream) -> TokenStream {
+    let n = arity(input);
+    let method_name_str = format!("merge_grp_tags_{n}");
     let method_name = format_ident!("{method_name_str}");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
+    let tag_typs = type_tokens(n);
     let key_typ_cons: Vec<_> = (0..n)
         .map(|i| {
             let typ = format_ident!("T{}", i);
@@ -2301,85 +1859,12 @@ pub fn merge_group_decl(input: TokenStream) -> TokenStream {
             }
         })
         .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + StateTag + PartialEq + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let func_arg_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                Vec<(#typ, #typ::Value)>
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
-    quote! {
-        /// Merge states of tags in the dimension of tag type.
-        ///
-        /// The bridge task starts when the returned reader is first consumed.
-        /// * `capacity` - the capacity of new state channel.
-        /// * `func` - how to merge states of tags of the same tag type.
-        fn #method_name<#(#tag_typs)*, S, F>(&self, capacity: usize, func: F) -> Result<Reader<S>, TagGroupUsageError<Self::K>>
-        where
-            #(#key_typ_cons)*
-            #(#tag_typ_cons)*
-            S: AsState,
-            F: 'static + Fn(#(#func_arg_typs)*) -> S + Send;
-    }
-    .into()
-}
-
-#[proc_macro]
-pub fn merge_group_impl(input: TokenStream) -> TokenStream {
-    let lit_n = parse_macro_input!(input as LitInt);
-    let n = lit_n
-        .base10_parse::<usize>()
-        .expect("Input can only be a number of type [usize].");
-    assert!(n > 1, "Input number should be greater than 1.");
-    let method_name_str = format!("merge_group_{n}");
-    let method_name = format_ident!("{method_name_str}");
-    let tag_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {#typ}
-        }),
-        quote! {,},
-    )
-    .collect();
-    let key_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                Self::K: KeyIsTag<#typ>,
-            }
-        })
-        .collect();
-    let tag_typ_cons: Vec<_> = (0..n)
-        .map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                #typ: 'static + Clone + Debug + Eq + std::hash::Hash + Into<Self::K> + StateTag + PartialEq + Send + Sync + TryFrom<Self::K, Error = &'static str> + Unpin,
-                #typ::Value: AsState,
-            }
-        })
-        .collect();
-    let func_arg_typs: Vec<_> = itertools::intersperse(
-        (0..n).map(|i| {
-            let typ = format_ident!("T{}", i);
-            quote! {
-                Vec<(#typ, #typ::Value)>
-            }
-        }),
-        quote! {,},
-    )
-    .collect();
+    let tag_typ_cons = tag_bounds(
+        n,
+        &quote! {Self::K},
+        &quote! {Eq + std::hash::Hash + Ord + PartialEq + TryFrom<Self::K, Error = &'static str> + Unpin +},
+    );
+    let func_arg_typs = group_callback_type_tokens(n);
     quote! {
         fn #method_name<#(#tag_typs)*, S, F>(&self, capacity: usize, func: F) -> Result<Reader<S>, TagGroupUsageError<Self::K>>
         where

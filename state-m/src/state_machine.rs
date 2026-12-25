@@ -2,22 +2,37 @@ use crate::{
     AsKey, AsState, DebugState, KeyIsTag, State, StateEvent, StateTag,
     barrier::AsPassCheck,
     handle::{ArcHandle, AsHandle, Handle, StateChangeError as HandleStateChangeError},
-    reader::Reader,
+    reader::{Reader, send_weak},
     source::Source,
 };
 use async_trait::async_trait;
-use dashmap::DashMap;
 use itertools::Itertools;
 use state_m_macro::*;
 use std::{
     any::type_name,
+    collections::HashMap,
     fmt::{self, Debug},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use thiserror::Error;
 use tokio_stream::{StreamExt, StreamMap, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
+
+/// Expand a family macro for every supported arity (2..=10).
+macro_rules! for_arity {
+    ($m:ident) => {
+        $m!(2);
+        $m!(3);
+        $m!(4);
+        $m!(5);
+        $m!(6);
+        $m!(7);
+        $m!(8);
+        $m!(9);
+        $m!(10);
+    };
+}
 
 /// The id of state machine.
 type Id = String;
@@ -29,6 +44,9 @@ type Label = String;
 type Fanout<S> = BroadcastStream<(State<S>, State<S>)>;
 /// Tags of one tag type plus their handles.
 type GroupItems<T> = (Vec<T>, Vec<ArcHandle<T>>);
+/// One registered handle plus its display metadata.
+type HandleEntry = (Label, Hidden, Box<dyn AsHandle>);
+type HandleMap<K> = HashMap<K, HandleEntry>;
 
 /// Build a merged event stream from a group's handles.
 fn group_streams<T>(tags: &[T], handles: &[ArcHandle<T>]) -> StreamMap<T, Fanout<T::Value>>
@@ -46,16 +64,33 @@ where
 /// StateMachine: data structure to store handles.
 /// * `K` - the `Tag` type to distinguish different handles.
 #[derive(Clone)]
-pub struct StateMachine<K>(Id, Arc<DashMap<K, (Label, Hidden, Box<dyn AsHandle>)>>)
+pub struct StateMachine<K>(Id, Arc<RwLock<HandleMap<K>>>)
 where
     K: AsKey;
+
+impl<K> StateMachine<K>
+where
+    K: AsKey,
+{
+    fn map_read(&self) -> RwLockReadGuard<'_, HandleMap<K>> {
+        self.1
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn map_write(&self) -> RwLockWriteGuard<'_, HandleMap<K>> {
+        self.1
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 impl<K> Debug for StateMachine<K>
 where
     K: AsKey,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} | keys - {}", self.0, self.1.len())
+        write!(f, "{} | keys - {}", self.0, self.map_read().len())
     }
 }
 
@@ -72,18 +107,21 @@ impl<K> StateMachine<K>
 where
     K: 'static + AsKey,
 {
-    fn get_handle<T>(&self, tag: T) -> Result<ArcHandle<T>, GetHandleError<K>>
+    /// Look up a handle by a borrowed tag. Only the map key is cloned; the
+    /// tag itself is left with the caller.
+    fn get_handle<T>(&self, tag: &T) -> Result<ArcHandle<T>, GetHandleError<K>>
     where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        let k = tag.clone().into();
-        match self.1.get(&k) {
-            Some(v) => match v.value().2.downcast_ref::<ArcHandle<T>>() {
+        let k: K = tag.clone().into();
+        let map = self.map_read();
+        match map.get(&k) {
+            Some(v) => match v.2.downcast_ref::<ArcHandle<T>>() {
                 Some(h) => Ok(h.clone()),
-                None => Err(GetHandleError::TypeNotMatch(self.id(), tag.into())),
+                None => Err(GetHandleError::TypeNotMatch(self.id(), k)),
             },
-            None => Err(GetHandleError::HandleNotExist(self.id(), tag.into())),
+            None => Err(GetHandleError::HandleNotExist(self.id(), k)),
         }
     }
 }
@@ -106,8 +144,8 @@ where
     /// Structured debug state of state machine.
     pub fn debug_state(&self) -> Vec<DebugState> {
         let mut states: Vec<DebugState> = Vec::new();
-        for item in self.1.iter().sorted_by_key(|k| k.key().clone()) {
-            let (_, (label, hidden, handle)) = item.pair();
+        let map = self.map_read();
+        for (_, (label, hidden, handle)) in map.iter().sorted_by_key(|(k, _)| *k) {
             let state_h = handle.debug_state();
             if !hidden {
                 states.push(DebugState {
@@ -127,7 +165,7 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        self.get_handle(tag).map(|v| v.is_source())
+        self.get_handle(&tag).map(|v| v.is_source())
     }
 
     /// Remove state source from state machine.
@@ -136,13 +174,15 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        match self.1.remove(&tag.clone().into()) {
-            Some((_, v)) => match v.2.downcast_ref::<ArcHandle<T>>() {
+        let k: K = tag.clone().into();
+        let removed = self.map_write().remove(&k);
+        match removed {
+            Some(v) => match v.2.downcast_ref::<ArcHandle<T>>() {
                 Some(h) => {
                     h.close();
                     Ok(true)
                 }
-                None => Err(GetHandleError::TypeNotMatch(self.id(), tag.clone().into())),
+                None => Err(GetHandleError::TypeNotMatch(self.id(), k)),
             },
             None => Ok(false),
         }
@@ -153,7 +193,7 @@ where
     where
         T: Clone + Into<K>,
     {
-        self.1.contains_key(&tag.clone().into())
+        self.map_read().contains_key(&tag.clone().into())
     }
 
     /// Count handles of tag type T.
@@ -163,13 +203,10 @@ where
         T: Clone + TryFrom<K>,
         <T as TryFrom<K>>::Error: Debug,
     {
-        let tags = self
-            .1
-            .iter()
-            .filter(|v| KeyIsTag::<T>::predicate(v.key()))
-            .map(|v| T::try_from(v.key().clone()).unwrap())
-            .collect::<Vec<_>>();
-        tags.len()
+        self.map_read()
+            .keys()
+            .filter(|k| KeyIsTag::<T>::predicate(*k))
+            .count()
     }
 
     /// Get reader of tag.
@@ -178,24 +215,29 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.reader())
+        Ok(self.get_handle(&tag)?.reader())
     }
 
     pub fn keys(&self) -> Vec<K> {
-        self.1.iter().map(|v| v.key().clone()).sorted().collect()
+        self.map_read().keys().cloned().sorted().collect()
     }
 
     /// List all tags.
     pub fn tags<T>(&self) -> Vec<T>
     where
         K: KeyIsTag<T>,
-        T: Into<K> + TryFrom<K, Error = &'static str>,
+        T: Into<K> + Ord + TryFrom<K, Error = &'static str>,
     {
-        self.1
-            .iter()
-            .filter(|v| KeyIsTag::<T>::predicate(v.key()))
-            .map(|v| T::try_from(v.key().clone()).unwrap())
-            .collect::<Vec<_>>()
+        self.map_read()
+            .keys()
+            .filter(|k| KeyIsTag::<T>::predicate(*k))
+            .filter_map(|k| {
+                let tag = T::try_from(k.clone()).ok();
+                debug_assert!(tag.is_some(), "KeyIsTag predicate disagreed with TryFrom");
+                tag
+            })
+            .sorted()
+            .collect()
     }
 
     /// Get value of tag.
@@ -204,7 +246,7 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.value())
+        Ok(self.get_handle(&tag)?.value())
     }
 
     /// Get state of tag.
@@ -213,7 +255,7 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.state())
+        Ok(self.get_handle(&tag)?.state())
     }
 
     /// Add source to state machine.
@@ -227,18 +269,31 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        let k = tag.clone().into();
-        if self.1.contains_key(&k) {
-            return Err(AddHandleError::AlreadyExist(self.id(), tag.into()));
+        if capacity == 0 {
+            return Err(AddHandleError::InvalidCapacity(
+                self.id(),
+                tag.into(),
+                capacity,
+            ));
         }
+        let k: K = tag.clone().into();
+        if self.map_read().contains_key(&k) {
+            return Err(AddHandleError::AlreadyExist(self.id(), k));
+        }
+        let label = format!("{tag:?}");
         let h = ArcHandle(Arc::new(Handle::from_source(
             self.id(),
-            tag.clone(),
+            tag,
             Source::<T::Value>::new(capacity, pass_checks),
         )));
         h.init().await;
-        self.1
-            .insert(k, (format!("{tag:?}"), T::HIDDEN, Box::new(h)));
+        let mut map = self.map_write();
+        // Re-check under the write lock: a concurrent add may have won the
+        // race while `init` was running. Never overwrite a live handle.
+        if map.contains_key(&k) {
+            return Err(AddHandleError::AlreadyExist(self.id(), k));
+        }
+        map.insert(k, (label, T::HIDDEN, Box::new(h)));
         Ok(())
     }
 
@@ -252,21 +307,21 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        let k = tag.clone().into();
-        if self.1.contains_key(&k) {
-            return Err(AddHandleError::AlreadyExist(self.id(), tag.into()));
+        let k: K = tag.clone().into();
+        if self.map_read().contains_key(&k) {
+            return Err(AddHandleError::AlreadyExist(self.id(), k));
         }
         if reader.is_closed() {
-            return Err(AddHandleError::ChannelClosed(self.id(), tag.into()));
+            return Err(AddHandleError::ChannelClosed(self.id(), k));
         }
-        let h = ArcHandle(Arc::new(Handle::from_reader(
-            self.id(),
-            tag.clone(),
-            reader,
-        )));
+        let label = format!("{tag:?}");
+        let h = ArcHandle(Arc::new(Handle::from_reader(self.id(), tag, reader)));
         h.init().await;
-        self.1
-            .insert(k, (format!("{tag:?}"), T::HIDDEN, Box::new(h)));
+        let mut map = self.map_write();
+        if map.contains_key(&k) {
+            return Err(AddHandleError::AlreadyExist(self.id(), k));
+        }
+        map.insert(k, (label, T::HIDDEN, Box::new(h)));
         Ok(())
     }
 
@@ -276,16 +331,16 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.touch().await?)
+        Ok(self.get_handle(&tag)?.touch().await?)
     }
 
-    /// Touch a tag, trigger an state event using the value which is same as before, and wait the event arriving all readers.
+    /// Touch a tag, trigger an state event using the value which is same as before, and wait until the event is delivered to all currently subscribed readers.
     pub async fn wait_touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, K>>
     where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.wait_touch().await?)
+        Ok(self.get_handle(&tag)?.wait_touch().await?)
     }
 
     /// Change a tag forcefully, ignore whether the value has changed.
@@ -294,16 +349,16 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.force(s).await?)
+        Ok(self.get_handle(&tag)?.force(s).await?)
     }
 
-    /// Change a tag forcefully, ignore whether the value has changed, and wait the event arriving all readers.
+    /// Change a tag forcefully, ignore whether the value has changed, and wait until the event is delivered to all currently subscribed readers.
     pub async fn wait_force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, K>>
     where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.wait_force(s).await?)
+        Ok(self.get_handle(&tag)?.wait_force(s).await?)
     }
 
     /// Alter a tag, if the value is same as before, no state event will be triggered.
@@ -312,7 +367,7 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.alter(s).await?)
+        Ok(self.get_handle(&tag)?.alter(s).await?)
     }
 
     /// Try to change a tag, if the current value of tag is same as the value to compare, change the tag with the new value, otherwise nothing will happen.
@@ -326,19 +381,19 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.cmp_alter(s, s_cmp).await?)
+        Ok(self.get_handle(&tag)?.cmp_alter(s, s_cmp).await?)
     }
 
-    /// Alter a tag, and wait the event arriving all readers, if the value is same as before, no state event will be triggered.
+    /// Alter a tag, and wait until the event is delivered to all currently subscribed readers, if the value is same as before, no state event will be triggered.
     pub async fn wait_alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, K>>
     where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.wait_alter(s).await?)
+        Ok(self.get_handle(&tag)?.wait_alter(s).await?)
     }
 
-    /// Try to change a tag, if the current value of tag is same as the value to compare, change the tag with the new value, and wait the event arriving all readers, otherwise nothing will happen.
+    /// Try to change a tag, if the current value of tag is same as the value to compare, change the tag with the new value, and wait until the event is delivered to all currently subscribed readers, otherwise nothing will happen.
     pub async fn wait_cmp_alter<T>(
         &self,
         tag: T,
@@ -349,7 +404,7 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.wait_cmp_alter(s, s_cmp).await?)
+        Ok(self.get_handle(&tag)?.wait_cmp_alter(s, s_cmp).await?)
     }
 
     /// Amend a tag, using a function which takes current value of the tag and produce new value of the tag.
@@ -362,7 +417,7 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.amend(f).await?)
+        Ok(self.get_handle(&tag)?.amend(f).await?)
     }
 
     /// Try to amend a tag, using a function which takes current value of the tag and produce new value of the tag,
@@ -377,10 +432,10 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.cmp_amend(f, s_cmp).await?)
+        Ok(self.get_handle(&tag)?.cmp_amend(f, s_cmp).await?)
     }
 
-    /// Amend a tag, using a function which takes current value of the tag and produce new value of the tag, and wait the event arriving all readers.
+    /// Amend a tag, using a function which takes current value of the tag and produce new value of the tag, and wait until the event is delivered to all currently subscribed readers.
     pub async fn wait_amend<T>(
         &self,
         tag: T,
@@ -390,11 +445,11 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.wait_amend(f).await?)
+        Ok(self.get_handle(&tag)?.wait_amend(f).await?)
     }
 
     /// Try to amend a tag, using a function which takes current value of the tag and produce new value of the tag,
-    /// if the current value of tag is same as the value to compare, change the tag with the new value, and wait the event arriving all readers.
+    /// if the current value of tag is same as the value to compare, change the tag with the new value, and wait until the event is delivered to all currently subscribed readers.
     pub async fn wait_cmp_amend<T>(
         &self,
         tag: T,
@@ -405,7 +460,7 @@ where
         T: 'static + Clone + Debug + Into<K> + StateTag + Send + Sync,
         T::Value: AsState,
     {
-        Ok(self.get_handle(tag)?.wait_cmp_amend(f, s_cmp).await?)
+        Ok(self.get_handle(&tag)?.wait_cmp_amend(f, s_cmp).await?)
     }
 
     /// Watch a tag, and responds to it's state events.
@@ -422,7 +477,7 @@ where
         let id = self.id();
         let cancel_token = CancellationToken::new();
         let cancel_token_c = cancel_token.clone();
-        let handle = self.get_handle(tag.clone())?;
+        let handle = self.get_handle(&tag)?;
         let (mut rx, token) = handle.fanout();
         tokio::spawn(async move {
             tracing::info!("{id} | watch | {tag:?} -- start");
@@ -467,11 +522,15 @@ where
             + Unpin,
         T::Value: AsState,
     {
-        let tags = self
-            .1
-            .iter()
-            .filter(|v| KeyIsTag::<T>::predicate(v.key()))
-            .map(|v| T::try_from(v.key().clone()).unwrap())
+        let map = self.map_read();
+        let tags = map
+            .keys()
+            .filter(|k| KeyIsTag::<T>::predicate(*k))
+            .filter_map(|k| {
+                let tag = T::try_from(k.clone()).ok();
+                debug_assert!(tag.is_some(), "KeyIsTag predicate disagreed with TryFrom");
+                tag
+            })
             .sorted()
             .collect::<Vec<_>>();
         if tags.is_empty() {
@@ -481,7 +540,13 @@ where
         }
         let handles: Vec<_> = tags
             .iter()
-            .map(|t| self.get_handle(t.clone()).unwrap())
+            .map(|t| {
+                let k: K = t.clone().into();
+                map.get(&k)
+                    .and_then(|v| v.2.downcast_ref::<ArcHandle<T>>())
+                    .expect("handle disappeared while holding the map read lock")
+                    .clone()
+            })
             .collect();
         Ok((tags, handles))
     }
@@ -514,12 +579,10 @@ where
         let (tags, handles) = self.group_items::<T>()?;
         let mut stream_map = group_streams(&tags, &handles);
         let get_all_states = move || {
-            let states = tags
-                .iter()
+            tags.iter()
                 .zip(handles.iter())
                 .map(|(t, h)| (t.clone(), StateChange::UnChange(h.state())))
-                .collect::<Vec<_>>();
-            states
+                .collect::<Vec<_>>()
         };
         let id = self.id();
         let cancel_token = CancellationToken::new();
@@ -558,7 +621,7 @@ where
     ///
     /// The bridge task starts when the returned reader is first consumed.
     /// Events emitted before that are not replayed.
-    pub fn influx_group<T>(
+    pub fn influx_grp_tags<T>(
         &self,
         capacity: usize,
     ) -> Result<Reader<T::Value>, TagGroupUsageError<K>>
@@ -580,12 +643,15 @@ where
             + Unpin,
         T::Value: AsState,
     {
+        if capacity == 0 {
+            return Err(TagGroupUsageError::InvalidCapacity(capacity));
+        }
         let (tags, handles) = self.group_items::<T>()?;
         let upstreams = handles.iter().map(|h| h.lifeline()).collect();
         let weaks = handles.iter().map(|h| h.downgrade()).collect::<Vec<_>>();
         let id = self.id();
         let (tx, _) = tokio::sync::broadcast::channel(capacity);
-        let tx_c = tx.clone();
+        let tx_weak = tx.downgrade();
         let mut reader = Reader::new(
             capacity,
             tx,
@@ -608,19 +674,19 @@ where
             }
             let mut stream_map = group_streams(&tags, &handles);
             tokio::spawn(async move {
-                tracing::info!("{id} | influx_group -- start");
+                tracing::info!("{id} | influx_grp_tags -- start");
                 while let Some((_, Ok((s_new, _)))) = stream_map.next().await {
                     let event = StateEvent {
                         state: s_new,
                         is_touch: false,
-                        close_handle: None,
+                        wait: None,
                     };
-                    if tx_c.send(event).is_err() {
+                    if !send_weak(&tx_weak, event) {
                         break;
                     }
                 }
                 liveness.close();
-                tracing::info!("{id} | influx_group -- close");
+                tracing::info!("{id} | influx_grp_tags -- close");
             });
         });
         Ok(reader)
@@ -630,7 +696,7 @@ where
     ///
     /// The bridge task starts when the returned reader is first consumed.
     /// Events emitted before that are not replayed.
-    pub fn merge_group<T, S, F>(
+    pub fn merge_grp_tags<T, S, F>(
         &self,
         capacity: usize,
         func: F,
@@ -654,13 +720,16 @@ where
         S: AsState,
         F: 'static + Fn(Vec<(T, T::Value)>) -> S + Send,
     {
+        if capacity == 0 {
+            return Err(TagGroupUsageError::InvalidCapacity(capacity));
+        }
         let (tags, handles) = self.group_items::<T>()?;
         let upstreams = handles.iter().map(|h| h.lifeline()).collect();
         let weaks = handles.iter().map(|h| h.downgrade()).collect::<Vec<_>>();
         let caches: Vec<_> = handles.iter().map(|h| h.cache_r()).collect();
         let id = self.id();
         let (tx, _) = tokio::sync::broadcast::channel(capacity);
-        let tx_c = tx.clone();
+        let tx_weak = tx.downgrade();
         let mut reader = Reader::new(
             capacity,
             tx,
@@ -685,11 +754,11 @@ where
             let get_all_states = move || {
                 tags.iter()
                     .zip(caches.iter())
-                    .map(|(t, c)| ((*t).clone(), c.read().unwrap().value.clone()))
+                    .map(|(t, c)| ((*t).clone(), c.load().value.clone()))
                     .collect::<Vec<_>>()
             };
             tokio::spawn(async move {
-                tracing::info!("{id} | merge_group -- start");
+                tracing::info!("{id} | merge_grp_tags -- start");
                 while let Some((_, Ok(_))) = stream_map.next().await {
                     let states = get_all_states();
                     let value = func(states);
@@ -699,68 +768,28 @@ where
                             timestamp: chrono::Utc::now(),
                         },
                         is_touch: false,
-                        close_handle: None,
+                        wait: None,
                     };
-                    if tx_c.send(event).is_err() {
+                    if !send_weak(&tx_weak, event) {
                         break;
                     }
                 }
                 liveness.close();
-                tracing::info!("{id} | merge_group -- close");
+                tracing::info!("{id} | merge_grp_tags -- close");
             });
         });
         Ok(reader)
     }
 
-    watch_sm!(2);
-    watch_sm!(3);
-    watch_sm!(4);
-    watch_sm!(5);
-    watch_sm!(6);
-    watch_sm!(7);
-    watch_sm!(8);
-    watch_sm!(9);
-    watch_sm!(10);
+    for_arity!(watch_sm);
 
-    merge_reader_sm!(2);
-    merge_reader_sm!(3);
-    merge_reader_sm!(4);
-    merge_reader_sm!(5);
-    merge_reader_sm!(6);
-    merge_reader_sm!(7);
-    merge_reader_sm!(8);
-    merge_reader_sm!(9);
-    merge_reader_sm!(10);
+    for_arity!(merge_tags_sm);
 
-    split_reader_sm!(2);
-    split_reader_sm!(3);
-    split_reader_sm!(4);
-    split_reader_sm!(5);
-    split_reader_sm!(6);
-    split_reader_sm!(7);
-    split_reader_sm!(8);
-    split_reader_sm!(9);
-    split_reader_sm!(10);
+    for_arity!(split_tag_sm);
 
-    watch_group_sm!(2);
-    watch_group_sm!(3);
-    watch_group_sm!(4);
-    watch_group_sm!(5);
-    watch_group_sm!(6);
-    watch_group_sm!(7);
-    watch_group_sm!(8);
-    watch_group_sm!(9);
-    watch_group_sm!(10);
+    for_arity!(watch_group_sm);
 
-    merge_group_sm!(2);
-    merge_group_sm!(3);
-    merge_group_sm!(4);
-    merge_group_sm!(5);
-    merge_group_sm!(6);
-    merge_group_sm!(7);
-    merge_group_sm!(8);
-    merge_group_sm!(9);
-    merge_group_sm!(10);
+    for_arity!(merge_grp_tags_sm);
 }
 
 /// State change result.
@@ -810,6 +839,14 @@ pub trait HasStateMachine {
     fn state_machine(&self) -> &StateMachine<Self::K>;
 }
 
+/// Blanket extension trait providing state machine operations.
+///
+/// The `wait_*` methods complete once the change has been delivered to every
+/// reader currently subscribed to the source, including lazy chains. They do
+/// not wait for `watch` callbacks. A wait future may be dropped at any time:
+/// if the change already committed it stays applied, and a cancelled wait
+/// never rolls it back. Wrap `wait_*` with `tokio::time::timeout` or
+/// `tokio::select!` when a bound or cancellation is required.
 #[async_trait]
 pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// Judge if a Tag for state machine is a Source or Reader.
@@ -904,7 +941,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     fn tags<T>(&self) -> Vec<T>
     where
         Self::K: KeyIsTag<T>,
-        T: Into<Self::K> + TryFrom<Self::K, Error = &'static str>,
+        T: Into<Self::K> + Ord + TryFrom<Self::K, Error = &'static str>,
     {
         self.state_machine().tags::<T>()
     }
@@ -939,7 +976,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         self.state_machine().touch(tag).await
     }
 
-    /// Trigger a state change event, but doesn't change the state value, and wait for all readers finishing responding actions.
+    /// Trigger a state change event, but doesn't change the state value, and wait until the event is delivered to all currently subscribed readers.
     /// * `tag` - the `Tag` of the handle which you want to touch.
     async fn wait_touch<T>(&self, tag: T) -> Result<(), StateChangeError<T, Self::K>>
     where
@@ -960,7 +997,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         self.state_machine().force(tag, s).await
     }
 
-    /// Change a tag forcefully, ignore whether the value has changed, and wait the event arriving all readers.
+    /// Change a tag forcefully, ignore whether the value has changed, and wait until the event is delivered to all currently subscribed readers.
     /// * `tag` - the `Tag` of the handle which you want to alter.
     /// * `s` - the state to set.
     async fn wait_force<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
@@ -999,7 +1036,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         self.state_machine().cmp_alter(tag, s, s_cmp).await
     }
 
-    /// Alter a state in state machine, and wait for all readers finishing responding actions.
+    /// Alter a state in state machine, and wait until the event is delivered to all currently subscribed readers.
     /// * `tag` - the `Tag` of the handle which you want to alter.
     /// * `s` - the state to set.
     async fn wait_alter<T>(&self, tag: T, s: T::Value) -> Result<(), StateChangeError<T, Self::K>>
@@ -1010,7 +1047,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         self.state_machine().wait_alter(tag, s).await
     }
 
-    /// Alter a state in state machine, and wait for all readers finishing responding actions.
+    /// Alter a state in state machine, and wait until the event is delivered to all currently subscribed readers.
     /// * `tag` - the `Tag` of the handle which you want to alter.
     /// * `s` - the state to set.
     /// * `s_cmp` - the state to compare before set, if it is not the same as the current state, state will stay untouched.
@@ -1059,7 +1096,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         self.state_machine().cmp_amend(tag, f, s_cmp).await
     }
 
-    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value, and wait for all readers finishing responding actions.
+    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value, and wait until the event is delivered to all currently subscribed readers.
     /// * `tag` - the `Tag` of the handle which you want to amend.
     /// * `f` - the closure to be used on the current state to get a new state.
     async fn wait_amend<T>(
@@ -1074,7 +1111,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         self.state_machine().wait_amend(tag, f).await
     }
 
-    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value, and wait for all readers finishing responding actions.
+    /// Amend a state in state machine, with a closure which take the current state value as parameter and return new state value, and wait until the event is delivered to all currently subscribed readers.
     /// * `tag` - the `Tag` of the handle which you want to amend.
     /// * `f` - the closure to be used on the current state to get a new state.
     /// * `s_cmp` - the state to compare before set, if it is not the same as the current state, state will stay untouched.
@@ -1145,7 +1182,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     ///
     /// The bridge task starts when the returned reader is first consumed.
     /// * `capacity` - the capacity of new state channel.
-    fn influx_group<T>(
+    fn influx_grp_tags<T>(
         &self,
         capacity: usize,
     ) -> Result<Reader<T::Value>, TagGroupUsageError<Self::K>>
@@ -1167,7 +1204,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
             + Unpin,
         T::Value: AsState,
     {
-        self.state_machine().influx_group::<T>(capacity)
+        self.state_machine().influx_grp_tags::<T>(capacity)
     }
 
     /// Merge states of tags in the dimension of tag type.
@@ -1175,7 +1212,7 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
     /// The bridge task starts when the returned reader is first consumed.
     /// * `capacity` - the capacity of new state channel.
     /// * `func` - how to merge states of tags of the same tag type.
-    fn merge_group<T, S, F>(
+    fn merge_grp_tags<T, S, F>(
         &self,
         capacity: usize,
         func: F,
@@ -1199,58 +1236,18 @@ pub trait UseStateMachine: 'static + HasStateMachine + Sync {
         S: AsState,
         F: 'static + Fn(Vec<(T, T::Value)>) -> S + Send,
     {
-        self.state_machine().merge_group(capacity, func)
+        self.state_machine().merge_grp_tags(capacity, func)
     }
 
-    watch_impl!(2);
-    watch_impl!(3);
-    watch_impl!(4);
-    watch_impl!(5);
-    watch_impl!(6);
-    watch_impl!(7);
-    watch_impl!(8);
-    watch_impl!(9);
-    watch_impl!(10);
+    for_arity!(watch_impl);
 
-    merge_reader_impl!(2);
-    merge_reader_impl!(3);
-    merge_reader_impl!(4);
-    merge_reader_impl!(5);
-    merge_reader_impl!(6);
-    merge_reader_impl!(7);
-    merge_reader_impl!(8);
-    merge_reader_impl!(9);
-    merge_reader_impl!(10);
+    for_arity!(merge_tags_impl);
 
-    split_reader_impl!(2);
-    split_reader_impl!(3);
-    split_reader_impl!(4);
-    split_reader_impl!(5);
-    split_reader_impl!(6);
-    split_reader_impl!(7);
-    split_reader_impl!(8);
-    split_reader_impl!(9);
-    split_reader_impl!(10);
+    for_arity!(split_tag_impl);
 
-    watch_group_impl!(2);
-    watch_group_impl!(3);
-    watch_group_impl!(4);
-    watch_group_impl!(5);
-    watch_group_impl!(6);
-    watch_group_impl!(7);
-    watch_group_impl!(8);
-    watch_group_impl!(9);
-    watch_group_impl!(10);
+    for_arity!(watch_group_impl);
 
-    merge_group_impl!(2);
-    merge_group_impl!(3);
-    merge_group_impl!(4);
-    merge_group_impl!(5);
-    merge_group_impl!(6);
-    merge_group_impl!(7);
-    merge_group_impl!(8);
-    merge_group_impl!(9);
-    merge_group_impl!(10);
+    for_arity!(merge_grp_tags_impl);
 }
 
 #[async_trait]
@@ -1292,6 +1289,8 @@ where
     AlreadyExist(Id, K),
     #[error("{0} | the state channel for tag [{1:?}] has been closed.")]
     ChannelClosed(Id, K),
+    #[error("{0} | invalid capacity {2} for tag [{1:?}]; capacity must be greater than zero.")]
+    InvalidCapacity(Id, K, usize),
 }
 
 #[derive(Debug, Error)]
@@ -1301,6 +1300,8 @@ where
 {
     #[error("Should not use duplicate tags.")]
     DuplicatedTags,
+    #[error("Invalid capacity {0}; capacity must be greater than zero.")]
+    InvalidCapacity(usize),
     #[error(transparent)]
     GetHandleError(#[from] GetHandleError<K>),
 }
@@ -1314,6 +1315,8 @@ where
     DuplicatedTagTyps,
     #[error("There is no tag of type '{_0}'")]
     NoTagOfTyp(String),
+    #[error("Invalid capacity {0}; capacity must be greater than zero.")]
+    InvalidCapacity(usize),
     #[error(transparent)]
     TagUsageError(#[from] TagUsageError<K>),
 }

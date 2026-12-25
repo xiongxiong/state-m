@@ -76,7 +76,7 @@ The `Debug` label is what appears in `debug_state()`, the generated tag struct n
 | `assoc` | type | **yes** | — | associated state value type, exposed as `StateTag::Value` |
 | `label` | expression | no | generated type name | `Debug` text; the expression evaluates on the generated tag struct (`self.0`, `self.field`, …) |
 | `hidden` | bool | no | `false` | omit the tag from `StateMachine::debug_state()` |
-| `record` | bool | no | `true` | emit per-change tracing logs for this tag |
+| `record` | bool | no | `true` | emit per-change tracing logs for this tag; set `record = false` to disable the logging overhead for hot tags |
 | `generics` | `<A, B>` | no | — | include enum generic parameters in unit-variant tag structs |
 
 `generics` is needed only when a unit variant's tag type must carry generic parameters that are not present in its fields. On non-unit variants the type parameters are already inferred from the fields, so the entry is not needed.
@@ -146,12 +146,12 @@ use state_m::*;
 
 | Macro family | Generated API |
 |---|---|
-| `influx_reader!(N)` | `influx_reader_N` |
-| `watch_sm!(N)`, `watch_decl!(N)`, `watch_impl!(N)` | `watch_N` |
-| `merge_reader_sm!(N)`, `merge_reader_decl!(N)`, `merge_reader_impl!(N)` | `merge_reader_N` |
-| `split_reader_sm!(N)`, `split_reader_decl!(N)`, `split_reader_impl!(N)` | `split_reader_N` |
-| `watch_group_sm!(N)`, `watch_group_decl!(N)`, `watch_group_impl!(N)` | `watch_group_N` |
-| `merge_group_sm!(N)`, `merge_group_decl!(N)`, `merge_group_impl!(N)` | `merge_group_N` |
+| `influx_readers!(N)` | `influx_readers_N` |
+| `watch_sm!(N)`, `watch_impl!(N)` | `watch_N` |
+| `merge_tags_sm!(N)`, `merge_tags_impl!(N)` | `merge_tags_N` |
+| `split_tag_sm!(N)`, `split_tag_impl!(N)` | `split_tag_N` |
+| `watch_group_sm!(N)`, `watch_group_impl!(N)` | `watch_group_N` |
+| `merge_grp_tags_sm!(N)`, `merge_grp_tags_impl!(N)` | `merge_grp_tags_N` |
 
 `N` must be greater than 1. `state-m` expands each family for `2..=10`. The generated code uses private `state-m` types and accessors, so these macros are not a stable user-facing API and are not re-exported by `state-m`.
 

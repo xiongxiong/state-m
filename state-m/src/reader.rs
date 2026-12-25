@@ -2,20 +2,57 @@ use crate::{
     AsState,
     barrier::AsPassCheck,
     inner::{Inner, Liveness},
-    state::{State, StateEvent},
+    state::{State, StateCache, StateEvent, state_cache},
 };
 use derivative::Derivative;
-use state_m_macro::influx_reader;
+use state_m_macro::influx_readers;
 use std::{
     ops::Deref,
     pin::Pin,
-    sync::{Arc, Mutex, Once, RwLock},
+    sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast::{Receiver, Sender, WeakSender, channel, error::RecvError};
 use tokio_stream::{StreamExt as _, StreamMap, wrappers::BroadcastStream};
 
 pub type GetIni<S> =
     Pin<Arc<dyn Fn() -> Pin<Box<dyn Future<Output = State<S>> + Send>> + Send + Sync>>;
+
+/// Deliver an event from a lazy bridge to its output channel.
+///
+/// The bridge holds only a [`WeakSender`], so an idle bridge never keeps a
+/// dropped `Reader` alive. A successful upgrade with zero receivers means the
+/// `Reader` still exists but has no subscribed handles: the event is skipped
+/// and the bridge keeps running for future `add_reader` calls. `false` means
+/// every `Reader` clone is gone and the bridge should exit.
+pub(crate) fn send_weak<S>(tx: &WeakSender<StateEvent<S>>, event: StateEvent<S>) -> bool
+where
+    S: AsState,
+{
+    match tx.upgrade() {
+        Some(sender) => {
+            if sender.receiver_count() > 0 {
+                let _ = sender.send(event);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Expand a family macro for every supported arity (2..=10).
+macro_rules! for_arity {
+    ($m:ident) => {
+        $m!(2);
+        $m!(3);
+        $m!(4);
+        $m!(5);
+        $m!(6);
+        $m!(7);
+        $m!(8);
+        $m!(9);
+        $m!(10);
+    };
+}
 
 /// Starts a bridge task on first use, at most once.
 ///
@@ -24,32 +61,33 @@ pub type GetIni<S> =
 /// exists or that do not need one.
 #[derive(Clone)]
 pub(crate) struct StartOnce {
-    once: Arc<Once>,
+    // The option itself is the "once": the first caller takes the function,
+    // later callers see `None`. Unlike `std::sync::Once`, a panic in the
+    // closure does not poison the start hook for every later consumer.
     f: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
 
 impl StartOnce {
     pub(crate) fn ready() -> Self {
         Self {
-            once: Arc::new(Once::new()),
             f: Arc::new(Mutex::new(None)),
         }
     }
 
     pub(crate) fn deferred(f: impl FnOnce() + Send + 'static) -> Self {
         Self {
-            once: Arc::new(Once::new()),
             f: Arc::new(Mutex::new(Some(Box::new(f)))),
         }
     }
 
     pub(crate) fn start(&self) {
-        self.once.call_once(|| {
-            let f = self.f.lock().unwrap().take();
-            if let Some(f) = f {
-                f();
-            }
-        });
+        let f = match self.f.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(f) = f {
+            f();
+        }
     }
 }
 
@@ -61,7 +99,7 @@ where
     S: AsState,
 {
     pub(crate) inner: Inner<S>,
-    pub(crate) cache_r: Arc<RwLock<State<S>>>,
+    pub(crate) cache_r: StateCache<S>,
     #[derivative(Debug = "ignore")]
     pub(crate) get_ini: GetIni<S>,
     #[derivative(Debug = "ignore")]
@@ -86,7 +124,7 @@ where
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
-            cache_r: Default::default(),
+            cache_r: state_cache(),
             get_ini: self.get_ini.clone(),
             start: self.start.clone(),
         }
@@ -103,7 +141,7 @@ where
         inner.close();
         Self {
             inner,
-            cache_r: Default::default(),
+            cache_r: state_cache(),
             get_ini: Arc::pin(|| Box::pin(async move { State::unset() })),
             start: StartOnce::ready(),
         }
@@ -117,7 +155,7 @@ where
     pub(crate) fn from(inner: Inner<S>, get_ini: GetIni<S>) -> Self {
         Self {
             inner,
-            cache_r: Default::default(),
+            cache_r: state_cache(),
             get_ini,
             start: StartOnce::ready(),
         }
@@ -135,6 +173,7 @@ where
         pass_checks: Arc<Vec<Arc<dyn AsPassCheck + Send + Sync>>>,
         get_ini: GetIni<S>,
     ) -> Self {
+        assert!(capacity > 0, "capacity must be greater than zero");
         Self {
             inner: Inner {
                 capacity,
@@ -142,7 +181,7 @@ where
                 pass_checks,
                 liveness: Liveness::new(Vec::new()),
             },
-            cache_r: Default::default(),
+            cache_r: state_cache(),
             get_ini,
             start: StartOnce::ready(),
         }
@@ -187,10 +226,13 @@ where
         self.inner.liveness = liveness;
     }
 
-    /// Weak channel sender and start hook of this reader, for bridging it
-    /// without keeping the producer alive.
-    pub(crate) fn producer(&self) -> (WeakSender<StateEvent<S>>, StartOnce) {
-        (self.inner.sender.downgrade(), self.start.clone())
+    /// Channel sender and start hook of this reader.
+    ///
+    /// A composed reader owns the sender for its whole life: this keeps the
+    /// upstream bridge running even if the caller drops the input `Reader`
+    /// after handing it to a merge/influx constructor.
+    pub(crate) fn producer(&self) -> (Sender<StateEvent<S>>, StartOnce) {
+        (self.inner.sender.clone(), self.start.clone())
     }
 
     /// Subscribe to this reader's events, starting its bridge task if needed.
@@ -215,11 +257,16 @@ where
 {
     /// Check whether the producer feeding this reader has terminated.
     ///
-    /// A reader can no longer emit events once its source handle was dropped
-    /// or its bridge task exited. Derived readers propagate closure from their
-    /// upstream; single-input bridges close as soon as that input closes, while
-    /// aggregating bridges close only once every input is closed. This does not
-    /// consume or start the reader.
+    /// A reader is closed once its upstream producer is permanently gone
+    /// (source handle dropped, upstream reader closed) or once every clone of
+    /// this reader has been dropped. Removing all handlers with `del_handle`
+    /// does **not** close the reader: its lazy bridge stays alive while any
+    /// `Reader` clone exists, so the same reader can be attached again with
+    /// `add_reader`. A source handle cannot be reopened; create new readers
+    /// from the new source instead. Derived readers propagate closure from
+    /// their upstream; single-input bridges close as soon as that input
+    /// closes, while aggregating bridges close only once every input is
+    /// closed. This does not consume or start the reader.
     pub fn is_closed(&self) -> bool {
         self.inner.liveness.is_closed()
     }
@@ -270,7 +317,7 @@ where
         Fut: Future<Output = T> + Send,
     {
         let (tx, _) = channel(self.inner.capacity);
-        let tx_c = tx.clone();
+        let tx_weak = tx.downgrade();
         let parent_sender = self.inner.sender.clone();
         let parent_start = self.start.clone();
         let arc_f = Arc::new(f);
@@ -304,6 +351,9 @@ where
             let mut rx_o = parent_sender.subscribe();
             parent_start.start();
             tokio::spawn(async move {
+                // Keep the parent channel alive for this bridge; its own
+                // bridge may otherwise see no strong sender and stop.
+                let _parent_keepalive = parent_sender;
                 loop {
                     match rx_o.recv().await {
                         Ok(s) => {
@@ -314,9 +364,9 @@ where
                                     timestamp: s.state.timestamp,
                                 },
                                 is_touch: s.is_touch,
-                                close_handle: s.close_handle,
+                                wait: s.wait,
                             };
-                            if tx_c.send(s_new).is_err() {
+                            if !send_weak(&tx_weak, s_new) {
                                 break;
                             }
                         }
@@ -337,20 +387,21 @@ where
 ///
 /// The bridge task starts when the returned reader is first consumed. Events
 /// emitted before that are not replayed.
-pub fn influx_group<T>(readers: Vec<Reader<T>>, capacity: usize) -> Reader<T>
+///
+/// # Panics
+/// Panics if `capacity` is zero.
+pub fn influx_grp_readers<T>(readers: Vec<Reader<T>>, capacity: usize) -> Reader<T>
 where
     T: AsState,
 {
+    assert!(capacity > 0, "capacity must be greater than zero");
     let (tx, _) = channel(capacity);
-    let tx_c = tx.clone();
-    let pass_checks: Vec<_> = itertools::concat(readers.iter().map(|item| {
-        item.inner
-            .pass_checks
-            .as_ref()
+    let tx_weak = tx.downgrade();
+    let pass_checks: Vec<_> = itertools::concat(
+        readers
             .iter()
-            .map(|v| v.clone())
-            .collect::<Vec<_>>()
-    }));
+            .map(|item| item.inner.pass_checks.as_ref().to_vec()),
+    );
     let upstreams: Vec<_> = readers.iter().map(|item| item.liveness()).collect();
     let producers: Vec<_> = readers.iter().map(|item| item.producer()).collect();
     let mut reader = Reader::from_parts(
@@ -364,26 +415,18 @@ where
         if liveness.is_closed() {
             return;
         }
-        let mut senders = Vec::with_capacity(producers.len());
-        for (weak, _) in producers.iter() {
-            match weak.upgrade() {
-                Some(sender) => senders.push(sender),
-                None => {
-                    liveness.close();
-                    return;
-                }
-            }
-        }
         let mut stream_map: StreamMap<usize, _> = StreamMap::new();
-        for (i, sender) in senders.iter().enumerate() {
+        for (i, (sender, _)) in producers.iter().enumerate() {
             stream_map.insert(i, BroadcastStream::new(sender.subscribe()));
         }
         for (_, start) in producers.iter() {
             start.start();
         }
         tokio::spawn(async move {
+            // Keep the input channels alive while this bridge runs.
+            let _inputs = producers;
             while let Some((_, Ok(s))) = stream_map.next().await {
-                if tx_c.send(s).is_err() {
+                if !send_weak(&tx_weak, s) {
                     break;
                 }
             }
@@ -393,12 +436,19 @@ where
     reader
 }
 
-influx_reader!(2);
-influx_reader!(3);
-influx_reader!(4);
-influx_reader!(5);
-influx_reader!(6);
-influx_reader!(7);
-influx_reader!(8);
-influx_reader!(9);
-influx_reader!(10);
+for_arity!(influx_readers);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_once_is_not_poisoned_by_panic() {
+        let start = StartOnce::deferred(|| panic!("boom"));
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start.start()));
+        assert!(first.is_err());
+        // The hook was consumed by the panicking call; later consumers must
+        // see a no-op instead of a poisoned Once panic.
+        start.start();
+    }
+}

@@ -2,6 +2,7 @@
 name = "state-m-macro"
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.85"
 description = "The library implements convenient macros for state-m crate."
 repository = "https://github.com/xiongxiong/state-m-macro"
 authors = ["WonderBear<ximengwuheng@163.com>"]
@@ -10,6 +11,9 @@ license = "MIT"
 
 [lib]
 proc-macro = true
+
+[lints]
+workspace = true
 
 [dependencies]
 itertools = "0.15"

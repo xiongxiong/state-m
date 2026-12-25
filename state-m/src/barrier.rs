@@ -37,7 +37,7 @@ where
 
 impl<T> AsPassCheck for Arc<T>
 where
-    T: AsPassCheck,
+    T: AsPassCheck + ?Sized,
 {
     fn is_open(&self) -> bool {
         self.as_ref().is_open()
@@ -53,10 +53,13 @@ pub struct Barrier(Arc<AtomicUsize>, Arc<Notify>);
 
 impl Drop for Barrier {
     fn drop(&mut self) {
-        let counter = self.0.update(Ordering::Release, Ordering::Acquire, |c| {
-            if c == usize::MIN { c } else { c - 1 }
-        });
-        if counter <= 1 {
+        let previous = self
+            .0
+            .fetch_update(Ordering::Release, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(1))
+            })
+            .unwrap_or(usize::MIN);
+        if previous <= 1 {
             self.1.notify_waiters();
         }
     }
@@ -81,13 +84,12 @@ impl Barriers {
     }
 
     pub fn add_barrier(&self) -> Option<Barrier> {
-        let counter = self.0.update(Ordering::Release, Ordering::Acquire, |c| {
-            if c < usize::MAX { c + 1 } else { c }
-        });
-        if counter == usize::MAX {
-            return None;
-        } else {
-            Some(Barrier(self.0.clone(), self.1.clone()))
+        match self
+            .0
+            .fetch_update(Ordering::Release, Ordering::Acquire, |c| c.checked_add(1))
+        {
+            Ok(_) => Some(Barrier(self.0.clone(), self.1.clone())),
+            Err(_) => None,
         }
     }
 }
@@ -97,7 +99,7 @@ pub struct Door(Arc<AtomicBool>, Arc<Notify>);
 
 impl AsPassCheck for Door {
     fn is_open(&self) -> bool {
-        self.0.load(Ordering::Acquire) == false
+        !self.0.load(Ordering::Acquire)
     }
 
     fn notified(&self) -> Notified<'_> {
@@ -158,6 +160,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_barrier_counter_overflow() {
+        let barriers = Barriers::default();
+        barriers.0.store(usize::MAX, Ordering::Release);
+        assert!(barriers.add_barrier().is_none());
+        assert_eq!(usize::MAX, barriers.0.load(Ordering::Acquire));
+
+        barriers.0.store(usize::MAX - 1, Ordering::Release);
+        let guard = barriers.add_barrier().expect("one barrier still fits");
+        assert_eq!(usize::MAX, barriers.0.load(Ordering::Acquire));
+        assert!(barriers.add_barrier().is_none());
+        drop(guard);
+        assert_eq!(usize::MAX - 1, barriers.0.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn test_wait_open_arc_dyn() {
+        let check: Arc<dyn AsPassCheck + Send + Sync> = Arc::new(Door::new());
+        wait_open(&check).await;
+    }
+
     #[tokio::test]
     async fn test_wait_open_no_lost_wakeup() {
         let check = NotifyOnCheck::default();
@@ -167,7 +190,7 @@ mod tests {
         assert!(check.is_open());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_door() {
         let res: Arc<AtomicUsize> = Default::default();
         let door = Door::new();
@@ -208,7 +231,7 @@ mod tests {
         assert_eq!(100, res.load(Ordering::Acquire));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_barrier() {
         let res: Arc<AtomicUsize> = Default::default();
         let barriers = Barriers::new();
@@ -238,7 +261,7 @@ mod tests {
         let barriers_c = barriers.clone();
         tokio::spawn(async move {
             let barrier = barriers_c.add_barrier();
-            assert_eq!(true, barrier.is_some());
+            assert!(barrier.is_some());
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         });
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;

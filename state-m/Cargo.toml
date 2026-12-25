@@ -2,6 +2,7 @@
 name = "state-m"
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.85"
 description = "The library implements convenient state distribution and management mechanisms, facilitating collaborative work between components."
 repository = "https://github.com/xiongxiong/state-m"
 authors = ["WonderBear<ximengwuheng@163.com>"]
@@ -12,11 +13,11 @@ license = "MIT"
 anyhow = "1.0"
 async-trait = "0.1"
 chrono = "0.4"
-dashmap = "6.2"
 derivative = "2.2"
 downcast-rs = "2.0"
 itertools = "0.15"
-state-m-macro = "1.0"
+arc-swap = "1.7"
+state-m-macro = { version = "1.0", path = "../state-m-macro" }
 thiserror = "2.0"
 tokio = { version = "1.52", features = ["macros", "rt", "sync"] }
 tokio-stream = { version = "0.1", features = ["sync"]}
@@ -25,7 +26,10 @@ tracing = "0.1"
 
 [dev-dependencies]
 tracing-subscriber = "0.3"
-tokio = { version = "1.52", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.52", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
+
+[lints]
+workspace = true
 
 [features]
 default = []

@@ -86,6 +86,7 @@ where
         capacity: usize,
         pass_checks: Option<Vec<Arc<dyn AsPassCheck + Send + Sync>>>,
     ) -> Self {
+        assert!(capacity > 0, "capacity must be greater than zero");
         let (tx, _) = channel(capacity);
         Self {
             capacity,

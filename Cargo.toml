@@ -6,6 +6,7 @@ members = [
     "state-m-macro",
 ]
 
-[patch.crates-io]
-state-m = { path = "state-m" }
-state-m-macro = { path = "state-m-macro" }
+[workspace.lints.clippy]
+# Arity-specialized APIs and callback/stream types are intentionally verbose.
+too_many_arguments = "allow"
+type_complexity = "allow"

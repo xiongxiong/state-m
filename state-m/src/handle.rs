@@ -4,20 +4,17 @@ use crate::{
     inner::Liveness,
     reader::Reader,
     source::Source,
-    state::{State, StateEvent},
+    state::{State, StateCache, StateEvent, load_state},
 };
 use chrono::{DateTime, Utc};
 use downcast_rs::{Downcast, impl_downcast};
 use std::{
     fmt::Debug,
     ops::Deref,
-    sync::{Arc, OnceLock, RwLock, Weak},
+    sync::{Arc, OnceLock, Weak},
 };
 use thiserror::Error;
-use tokio::sync::{
-    broadcast::{Sender, channel},
-    mpsc,
-};
+use tokio::sync::broadcast::{Sender, channel};
 use tokio::{
     select,
     sync::broadcast::{
@@ -81,7 +78,7 @@ where
         let state = self.state();
         DebugStateH {
             state: format!("{:?}", state.value),
-            timestamp: state.timestamp.clone(),
+            timestamp: state.timestamp,
         }
     }
 }
@@ -147,9 +144,12 @@ where
         }
     }
 
-    pub fn cache_r(&self) -> Arc<RwLock<State<T::Value>>> {
+    /// Current state cache of the handle. For sources this is the
+    /// authoritative write cache, so reads observe updates immediately; for
+    /// readers it is the cache maintained by the reader's init loop.
+    pub fn cache_r(&self) -> StateCache<T::Value> {
         match self.inner {
-            HandleI::Source(ref source) => source.cache_r.clone(),
+            HandleI::Source(ref source) => source.cache_w.clone(),
             HandleI::Reader(ref reader) => reader.cache_r.clone(),
         }
     }
@@ -174,8 +174,8 @@ where
                     }
                 }
                 let res = {
-                    let mut guard = source.cache_w.write().unwrap();
-                    let old_state = guard.clone();
+                    let _write = source.lock_writes();
+                    let old_state = load_state(&source.cache_w);
                     let v_old = old_state.value.clone();
                     let v = f(v_old.clone());
                     if let Some(v_cmp) = to_cmp
@@ -193,12 +193,12 @@ where
                             timestamp: Utc::now(),
                         };
                         let (event, wait_rx) = if wait_arrival {
-                            let (tx, rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel(1);
+                            let (token, rx) = crate::state::WaitToken::channel();
                             (
                                 StateEvent {
                                     state: state.clone(),
                                     is_touch,
-                                    close_handle: Some(tx),
+                                    wait: Some(token),
                                 },
                                 Some(rx),
                             )
@@ -207,12 +207,12 @@ where
                                 StateEvent {
                                     state: state.clone(),
                                     is_touch,
-                                    close_handle: None,
+                                    wait: None,
                                 },
                                 None,
                             )
                         };
-                        *guard = state.clone();
+                        source.cache_w.store(Arc::new(state.clone()));
                         match source.sender.send(event) {
                             Ok(recver_count) => {
                                 if T::RECORD {
@@ -223,7 +223,7 @@ where
                                 (state, wait_rx)
                             }
                             Err(e) => {
-                                *guard = old_state;
+                                source.cache_w.store(Arc::new(old_state));
                                 return Err(e.into());
                             }
                         }
@@ -304,11 +304,11 @@ where
     }
 
     pub fn value(&self) -> T::Value {
-        self.cache_r().read().unwrap().value.clone()
+        self.state().value
     }
 
     pub fn state(&self) -> State<T::Value> {
-        self.cache_r().read().unwrap().clone()
+        load_state(&self.cache_r())
     }
 
     pub async fn touch(&self) -> Result<(), StateChangeError<T::Value>> {
@@ -411,17 +411,18 @@ where
         // Subscribe (and start a lazy reader) before reading the initial value
         // so events produced from now on are queued instead of lost.
         let mut recver = self.recver();
-        match self.inner {
-            HandleI::Reader(ref reader) => {
-                *cache_r.write().unwrap() = reader.get_ini.as_ref()().await;
-            }
-            _ => {}
+        if let HandleI::Reader(ref reader) = self.inner {
+            cache_r.store(Arc::new(reader.get_ini.as_ref()().await));
         }
         let sm_id = self.sm_id.clone();
         let tag = self.tag.clone();
         let cancel_token = self.cancel_token.clone();
         let pass_checks = self.pass_checks();
         let is_source = self.is_source();
+        // For sources, `cache_r` is the authoritative write cache that
+        // `inner_change` already updated before sending; the init loop only
+        // tracks the last state it forwarded for fanout's `old` value.
+        let mut last_source_state = State::<T::Value>::default();
         tokio::spawn(async move {
             tracing::info!("{sm_id} | {tag:?} | init -- start");
             loop {
@@ -436,8 +437,12 @@ where
                     r = recver.recv() => {
                         match r {
                             Ok(event) => {
-                                let s_old = { cache_r.read().unwrap().clone() };
                                 let s_new = event.state.clone();
+                                let s_old = if is_source {
+                                    last_source_state.clone()
+                                } else {
+                                    load_state(&cache_r)
+                                };
                                 // The initial value was read from the latest
                                 // upstream state; queued events older than it
                                 // must not overwrite it and cause a rollback.
@@ -457,8 +462,10 @@ where
                                     if !is_source && T::RECORD {
                                         tracing::debug!("{sm_id} | {tag:?} | recv -- {s_new:?}");
                                     }
-                                    {
-                                        *cache_r.write().unwrap() = s_new.clone();
+                                    if is_source {
+                                        last_source_state = s_new.clone();
+                                    } else {
+                                        cache_r.store(Arc::new(s_new.clone()));
                                     }
                                     if fanout_tx.send((s_new, s_old)).is_err() {
                                         break;
@@ -563,19 +570,19 @@ mod tests {
                     timestamp: old_ts,
                 },
                 is_touch: false,
-                close_handle: None,
+                wait: None,
             })
             .unwrap();
         gate_tx.send(()).unwrap();
         init_task.await.unwrap();
 
-        assert_eq!("latest", cache.read().unwrap().value);
-        assert_eq!(latest_ts, cache.read().unwrap().timestamp);
+        assert_eq!("latest", crate::state::load_state(&cache).value);
+        assert_eq!(latest_ts, crate::state::load_state(&cache).timestamp);
 
         // Let the init loop drain the queued stale event.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!("latest", cache.read().unwrap().value);
-        assert_eq!(latest_ts, cache.read().unwrap().timestamp);
+        assert_eq!("latest", crate::state::load_state(&cache).value);
+        assert_eq!(latest_ts, crate::state::load_state(&cache).timestamp);
 
         // A newer event is still applied.
         tx_send
@@ -585,11 +592,11 @@ mod tests {
                     timestamp: new_ts,
                 },
                 is_touch: false,
-                close_handle: None,
+                wait: None,
             })
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!("new", cache.read().unwrap().value);
-        assert_eq!(new_ts, cache.read().unwrap().timestamp);
+        assert_eq!("new", crate::state::load_state(&cache).value);
+        assert_eq!(new_ts, crate::state::load_state(&cache).timestamp);
     }
 }
