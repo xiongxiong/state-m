@@ -55,7 +55,7 @@ impl Drop for Barrier {
     fn drop(&mut self) {
         let previous = self
             .0
-            .fetch_update(Ordering::Release, Ordering::Acquire, |c| {
+            .try_update(Ordering::Release, Ordering::Acquire, |c| {
                 Some(c.saturating_sub(1))
             })
             .unwrap_or(usize::MIN);
@@ -86,7 +86,7 @@ impl Barriers {
     pub fn add_barrier(&self) -> Option<Barrier> {
         match self
             .0
-            .fetch_update(Ordering::Release, Ordering::Acquire, |c| c.checked_add(1))
+            .try_update(Ordering::Release, Ordering::Acquire, |c| c.checked_add(1))
         {
             Ok(_) => Some(Barrier(self.0.clone(), self.1.clone())),
             Err(_) => None,

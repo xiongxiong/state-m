@@ -1,6 +1,6 @@
 [package]
 name = "state-m"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.85"
 description = "The library implements convenient state distribution and management mechanisms, facilitating collaborative work between components."

@@ -137,8 +137,6 @@ where
 {
     fn default() -> Self {
         let inner = Inner::new(1, None);
-        // A default reader has no producer, so it can never emit events.
-        inner.close();
         Self {
             inner,
             cache_r: state_cache(),

@@ -968,18 +968,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_default_reader_is_closed() -> Result<()> {
-        let reader = Reader::<usize>::default();
-        assert!(reader.is_closed());
-        let unit = Unit::<TagInner, TagInner>::new("B");
-        let res = unit
-            .add_reader(TagOuterEx2(OuterEx2::default()), reader)
-            .await;
-        assert!(matches!(res, Err(AddHandleError::ChannelClosed(..))));
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_delete() -> Result<()> {
         init_tracing();
         let unit_a = Unit::<TagInner, TagInner>::new("A");
